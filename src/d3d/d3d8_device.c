@@ -1863,6 +1863,8 @@ static HRESULT __stdcall dev_SetTextureStageState(IDirect3DDevice8 *self, DWORD 
             return S_OK;
         g_device_state.tss[Stage][(DWORD)Type] = Value;
         d3d8_states_mark_sampler_dirty(Stage);
+        if ((DWORD)Type >= D3DTSS_BUMPENVMAT00 && (DWORD)Type <= D3DTSS_BUMPENVMAT11)
+            d3d8_combiners_mark_cb_dirty();
     }
     return S_OK;
 }
