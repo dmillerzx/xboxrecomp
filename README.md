@@ -2256,3 +2256,9 @@ bring-up that started it.
 - [RexGlueSDK](https://github.com/rexglue/rexglue-sdk) — Xbox 360 recomp runtime (Xenia as link-time library)
 - [Cxbx-Reloaded](https://github.com/Cxbx-Reloaded/Cxbx-Reloaded) — Xbox emulator (dynamic recomp)
 - [xemu](https://github.com/xemu-project/xemu) — Xbox emulator (LLE)
+
+---
+
+## Support
+
+If this project has been useful to you, you can support ongoing development on [GitHub Sponsors](https://github.com/sponsors/dmillerzx), [Ko-fi](https://ko-fi.com/dmillerzx), or [Buy Me a Coffee](https://buymeacoffee.com/dmillerzx). Totally optional—everything stays free and open source.
