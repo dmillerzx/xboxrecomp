@@ -449,9 +449,9 @@ extern "C" void recomp_audio_output_initialize(void)
         char *end;
         gain = std::strtod(setting, &end);
         if (end == setting || *end != '\0' || !std::isfinite(gain) ||
-            gain < 0.0 || gain > 1.0) {
+            gain < 0.0 || gain > 2.0) {
             std::fprintf(stderr,
-                "[audio-output] muted invalid RECOMP_AUDIO_GAIN (expected 0..1)\n");
+                "[audio-output] muted invalid RECOMP_AUDIO_GAIN (expected 0..2)\n");
             return;
         }
     }
@@ -460,11 +460,11 @@ extern "C" void recomp_audio_output_initialize(void)
         return;
     }
     HRESULT error = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(error)) {
+    if (FAILED(error) && error != RPC_E_CHANGED_MODE) {
         disableOutput("CoInitializeEx", error);
         return;
     }
-    com_initialized = true;
+    com_initialized = SUCCEEDED(error);
     error = XAudio2Create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR);
     if (FAILED(error)) {
         disableOutput("XAudio2Create", error);

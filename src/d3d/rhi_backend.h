@@ -85,6 +85,8 @@ typedef struct RhiBackend {
     int  (*occlusion_begin)(void);
     void (*occlusion_end)(RhiOcclusion *);
     int  (*occlusion_result)(const RhiOcclusion *, uint64_t *);
+    /* Pre-rotation degrees CW (0, 90, 180, 270); NULL means 0. */
+    uint32_t (*swapchain_transform)(void);
 } RhiBackend;
 
 extern const RhiBackend rhi_d3d11_backend;

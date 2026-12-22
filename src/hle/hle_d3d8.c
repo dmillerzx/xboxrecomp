@@ -191,6 +191,8 @@ static unsigned long      g_push_count, g_push_draws, g_push_other, g_push_nostr
 static unsigned long      g_frame_draws;    /* draws since the last Swap */
 static int                g_target_is_screen = 1;   /* the bound target is the screen */
 static unsigned long      g_screen_changes;          /* draws and clears that reached it */
+static unsigned long      g_screen_clears;           /* clears that reached the screen */
+static unsigned long      g_screen_draws_since_clear;/* screen draws since the last screen clear */
 static int                g_cpu_bb_locked;           /* the title locked the back buffer */
 static void cpu_frame_underlay(void);
 static HWND               g_shadow_hwnd;
@@ -782,6 +784,12 @@ static void shadow_host_mouse_button(void *user, int button, int down)
     }
 }
 
+static void shadow_host_mouse_wheel(void *user, float dy)
+{
+    (void)user;
+    recomp_mouse_wheel(dy);
+}
+
 static HWND shadow_window(UINT width, UINT height)
 {
     host_window_callbacks cb;
@@ -794,6 +802,7 @@ static HWND shadow_window(UINT width, UINT height)
     cb.on_fullscreen = shadow_host_fullscreen;
     cb.on_mouse_motion = shadow_host_mouse_motion;
     cb.on_mouse_button = shadow_host_mouse_button;
+    cb.on_mouse_wheel = shadow_host_mouse_wheel;
     /* The title's own name, out of its XBE certificate (UTF-8). */
     g_shadow_host = host_window_open((int)width, (int)height, xbox_XbeTitleName(), &cb);
     if (!g_shadow_host) {
@@ -1208,6 +1217,7 @@ struct shadow_program {
     DWORD    host;
     int      kind;
     int      from_slot;                  /* host belongs to g_slot_host, not this entry */
+    int      slot_address;               /* NV2A slot when from_slot != 0, else -1 */
     /* From the declaration (shadow_read_declaration), host programs only. */
     int      has_declaration;            /* the host has its vertex layout */
     UINT     extent;                     /* bytes of a vertex its declaration covers */
@@ -1394,25 +1404,32 @@ static void shadow_select_vertex_shader(uint32_t handle, uint32_t address)
         return;
     }
     i = shadow_program_find(handle);
-    if ((i < 0 || g_programs[i].from_slot) &&
-        address < SHADOW_PROGRAM_SLOTS && g_slot_loaded[address]) {
+    if ((i < 0 || g_programs[i].from_slot) && address < SHADOW_PROGRAM_SLOTS) {
         /* A handle whose program came from a slot: the object holds only the
          * declaration, and SelectVertexShaderDirect rewrites it on every
-         * call, so the layout is re-read each time it is selected. */
+         * call, so the layout is re-read each time it is selected. Even if the
+         * slot is loaded right after selection, remember slot_address so
+         * LoadVertexShaderProgram can sync the live selection immediately. */
         if (i < 0 && g_program_count < SHADOW_MAX_PROGRAMS) {
             i = g_program_count++;
             g_programs[i].guest = handle;
         }
         if (i >= 0) {
             static int said;
-            g_programs[i].host = g_slot_host[address];
-            g_programs[i].kind = SHADER_HOST_PROGRAM;
             g_programs[i].from_slot = 1;
-            shadow_read_declaration(i, handle);
-            if (said++ < 4)
-                fprintf(stderr, "[HLE-D3D8] shadow vertex shader 0x%08X: program from "
-                                "slot %u%s\n", handle, address,
-                        g_programs[i].has_declaration ? "" : " (no host layout)");
+            g_programs[i].slot_address = (int)address;
+            if (g_slot_loaded[address]) {
+                g_programs[i].host = g_slot_host[address];
+                g_programs[i].kind = SHADER_HOST_PROGRAM;
+                shadow_read_declaration(i, handle);
+                if (said++ < 4)
+                    fprintf(stderr, "[HLE-D3D8] shadow vertex shader 0x%08X: program from "
+                                    "slot %u%s\n", handle, address,
+                            g_programs[i].has_declaration ? "" : " (no host layout)");
+            } else {
+                g_programs[i].host = 0;
+                g_programs[i].kind = SHADER_NOT_REPLAYED;
+            }
         }
     }
     g_shadow_vs_slot = i;
@@ -2055,8 +2072,10 @@ states:
     hle_d3d8_shadow_apply_states(g_shadow);
     hle_d3d8_sync_palettes(g_shadow);
     g_frame_draws++;
-    if (g_target_is_screen)
+    if (g_target_is_screen) {
         g_screen_changes++;
+        g_screen_draws_since_clear++;
+    }
     return 1;
 }
 
@@ -2066,6 +2085,16 @@ states:
 unsigned long hle_d3d8_screen_changes(void)
 {
     return g_screen_changes;
+}
+
+unsigned long hle_d3d8_screen_clears(void)
+{
+    return g_screen_clears;
+}
+
+unsigned long hle_d3d8_screen_draws_since_clear(void)
+{
+    return g_screen_draws_since_clear;
 }
 
 /* ------------------------------------------------------------ frame dumps */
@@ -2809,6 +2838,8 @@ HLE_EXPORT(D3DDevice_Clear)
         }
         if (g_target_is_screen) {
             g_screen_changes++;
+            g_screen_clears++;
+            g_screen_draws_since_clear = 0;
             g_cpu_bb_locked = 0;    /* cleared over what the CPU wrote */
         }
         g_shadow_clears++;
@@ -2859,6 +2890,11 @@ void hle_d3d8_pb_clear(uint32_t surface, uint32_t color, uint32_t zstencil,
                             rect.x2 >= (LONG)g_target_width && rect.y2 >= (LONG)g_target_height);
     host_Clear(g_shadow, whole ? 0 : 1, whole ? NULL : &rect,
                xbox_clear_flags_to_host(surface), color, z, stencil);
+    if (g_target_is_screen) {
+        g_screen_changes++;
+        g_screen_clears++;
+        g_screen_draws_since_clear = 0;
+    }
     g_shadow_clears++;
     {
         static unsigned long said;
@@ -2898,6 +2934,10 @@ static void swap_timing_report(void)
             (double)g_swap_flush_max * ms * (double)g_swap_timed,
             (double)g_swap_present_ticks * ms,
             (double)g_swap_present_max * ms * (double)g_swap_timed);
+    extern void d3d8_StageProfileReport(unsigned long frames);
+    extern void hle_d3d8_pb_profile_report(unsigned long frames);
+    d3d8_StageProfileReport(g_swap_timed);
+    hle_d3d8_pb_profile_report(g_swap_timed);
     g_swap_gate_ticks = g_swap_body_ticks = g_swap_frame_ticks = 0;
     g_swap_flush_ticks = g_swap_present_ticks = 0;
     g_swap_flush_max = g_swap_present_max = 0;
@@ -4076,8 +4116,11 @@ static void shadow_track_vertex_shader(uint32_t guest, int has_function,
             if (g_programs[slot].kind == SHADER_HOST_PROGRAM && !g_programs[slot].from_slot)
                 host_vsh_delete_shader(g_programs[slot].host);
             g_programs[slot].from_slot = 0;
+            g_programs[slot].slot_address = -1;
         } else if (g_program_count < SHADOW_MAX_PROGRAMS) {
             slot = g_program_count++;
+            g_programs[slot].from_slot = 0;
+            g_programs[slot].slot_address = -1;
         }
 
         /* The host device's vtable has no CreateVertexShader slot; its vertex
@@ -4170,6 +4213,18 @@ HLE_EXPORT(D3DDevice_LoadVertexShaderProgram)
             host_vsh_delete_shader(g_slot_host[address]);
         g_slot_loaded[address] = SUCCEEDED(hr);
         g_slot_host[address] = SUCCEEDED(hr) ? host : 0;
+        if (SUCCEEDED(hr) && g_shadow_vs_is_program && g_shadow_vs_slot >= 0) {
+            struct shadow_program *p = &g_programs[g_shadow_vs_slot];
+            if (p->from_slot && p->slot_address == (int)address &&
+                (p->host != host || p->kind != SHADER_HOST_PROGRAM || !p->has_declaration)) {
+                g_pushed_active = 0;
+                p->host = host;
+                p->kind = SHADER_HOST_PROGRAM;
+                g_shadow_vs_kind = SHADER_HOST_PROGRAM;
+                shadow_read_declaration(g_shadow_vs_slot, p->guest);
+                host_SetVertexShader(g_shadow, host);
+            }
+        }
         if (!valid || !slot_program_cached(host) || g_slot_programs[g_slot_program_count - 1].host == host) {
             /* a new program, or one that could not be made: worth a line */
             if (logged < 64 && !(valid && hr == S_OK && g_slot_reloads && slot_program_cached(host) &&
@@ -4204,14 +4259,31 @@ HLE_EXPORT(D3DDevice_SelectVertexShader)
 {
     static int seen;
     uint32_t handle = HLE_ARG(0);
+    uint32_t address = HLE_ARG(1);
 
     first_call(&seen, "D3DDevice_SelectVertexShader", handle);
     if (original_missing(hle_original_D3DDevice_SelectVertexShader,
                          "D3DDevice_SelectVertexShader"))
         HLE_RETURN(0x80004005u);
     HLE_CALL_ORIGINAL(D3DDevice_SelectVertexShader);
-    if (g_shadow && handle)
-        shadow_select_vertex_shader(handle, HLE_ARG(1));
+    if (g_shadow) {
+        if (handle) {
+            shadow_select_vertex_shader(handle, address);
+        } else if (address < SHADOW_PROGRAM_SLOTS && g_shadow_vs_is_program &&
+                   g_shadow_vs_slot >= 0) {
+            struct shadow_program *p = &g_programs[g_shadow_vs_slot];
+            g_pushed_active = 0;
+            p->from_slot = 1;
+            p->slot_address = (int)address;
+            if (g_slot_loaded[address]) {
+                p->host = g_slot_host[address];
+                p->kind = SHADER_HOST_PROGRAM;
+                g_shadow_vs_kind = SHADER_HOST_PROGRAM;
+                shadow_read_declaration(g_shadow_vs_slot, p->guest);
+                host_SetVertexShader(g_shadow, p->host);
+            }
+        }
+    }
 }
 
 /* void D3DDevice_SetPixelShader(DWORD Handle)
@@ -6185,13 +6257,15 @@ HLE_EXPORT(D3DDevice_CopyRects)
          * it holds: the last frame, until the title draws the next. */
         int src_frame = !src_parent && sw == g_shadow_width && sh == g_shadow_height &&
                         hle_d3d8_is_framebuffer(HLE_MEM32(src + 4) & 0x0FFFFFFFu);
-        /* From now on the device keeps each presented frame for it. */
-        if (src_frame && g_backbuffer_va && src != g_backbuffer_va)
-            xbox_D3D8KeepFront(TRUE);
         if (dst != g_backbuffer_va &&
             (g_backbuffer_va ? (src == g_backbuffer_va || src_frame)
                              : (!src_parent && sw == g_shadow_width && sh == g_shadow_height)) &&
             dst_parent && HLE_MEM32(dst_parent + 4) == HLE_MEM32(dst + 4)) {
+            /* From now on the device keeps each presented frame for it
+             * (only when actually copying the front buffer into a texture,
+             * not for front->back buffer copies). */
+            if (src_frame && g_backbuffer_va && src != g_backbuffer_va)
+                xbox_D3D8KeepFront(TRUE);
             IDirect3DTexture8 *tex = hle_d3d8_render_texture(g_shadow, dst_parent);
             /* CopyRects(src, rects, count, dst, points): with rectangles,
              * only those, each to its point (or, with no points, to where
@@ -6317,6 +6391,34 @@ static void packed_current(const struct shadow_program *p, int k, uint8_t *dst)
  * (Cxbx-Reloaded's vertex buffer conversion). Returns NULL with *failed clear
  * when the current program packs nothing, and NULL with *failed set when the
  * copy cannot be made; otherwise the copy, and *stride grows to match. */
+typedef struct {
+    void  *ptr;
+    size_t cap;
+} ShadowScratch;
+
+static void *shadow_scratch_get(ShadowScratch *s, size_t need, int zero)
+{
+    size_t alloc_need = need ? need : 1;
+    if (alloc_need > s->cap) {
+        size_t ncap = s->cap ? s->cap : 4096;
+        void *np;
+        while (ncap < alloc_need)
+            ncap *= 2;
+        np = realloc(s->ptr, ncap);
+        if (!np)
+            return NULL;
+        s->ptr = np;
+        s->cap = ncap;
+    }
+    if (zero && need)
+        memset(s->ptr, 0, need);
+    return s->ptr;
+}
+
+static RECOMP_TLS ShadowScratch t_expand_scratch;
+static RECOMP_TLS ShadowScratch t_loop_scratch;
+static RECOMP_TLS ShadowScratch t_idx_scratch;
+
 static uint8_t *shadow_expand_vertices(const void *verts, UINT vertices, UINT *stride,
                                        uint32_t first, int *failed)
 {
@@ -6349,7 +6451,7 @@ static uint8_t *shadow_expand_vertices(const void *verts, UINT vertices, UINT *s
             }
         }
         out_stride = g_ff.out_stride;
-        out = calloc((size_t)vertices, out_stride);
+        out = shadow_scratch_get(&t_expand_scratch, (size_t)vertices * out_stride, 1);
         if (!out) {
             *failed = 1;
             return NULL;
@@ -6395,7 +6497,7 @@ static uint8_t *shadow_expand_vertices(const void *verts, UINT vertices, UINT *s
         UINT span = g_draw_overread;
 
         out_stride = (span + 3u) & ~3u;
-        out = calloc((size_t)vertices, out_stride);
+        out = shadow_scratch_get(&t_expand_scratch, (size_t)vertices * out_stride, 1);
         if (!out) {
             *failed = 1;
             return NULL;
@@ -6438,7 +6540,7 @@ static uint8_t *shadow_expand_vertices(const void *verts, UINT vertices, UINT *s
         UINT span = g_draw_overread > in_stride ? g_draw_overread : in_stride;
         out_stride = shift + ((span + 3u) & ~3u);
     }
-    out = calloc((size_t)vertices, out_stride);
+    out = shadow_scratch_get(&t_expand_scratch, (size_t)vertices * out_stride, 1);
     if (!out) {
         *failed = 1;
         return NULL;
@@ -6539,9 +6641,8 @@ void hle_d3d8_shadow_draw(uint32_t xpt, uint32_t count, const void *verts,
     if (expanded)
         verts = expanded;
     if (xpt == XPT_LINELOOP) {           /* close the loop: repeat vertex 0 */
-        loop = malloc((size_t)(count + 1) * host_stride);
+        loop = shadow_scratch_get(&t_loop_scratch, (size_t)(count + 1) * host_stride, 0);
         if (!loop) {
-            free(expanded);
             g_draws_failed++;
             return;
         }
@@ -6550,8 +6651,6 @@ void hle_d3d8_shadow_draw(uint32_t xpt, uint32_t count, const void *verts,
         verts = loop;
     }
     hr = host_DrawPrimitiveUP(g_shadow, pt, prims, verts, host_stride);
-    free(loop);
-    free(expanded);
     if (FAILED(hr))
         g_draws_failed++;
     else if (from_buffer)
@@ -6611,7 +6710,7 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
     switch (xpt) {
     case XPT_TRIANGLEFAN:
     case XPT_POLYGON:
-        list = malloc((size_t)prims * 3 * sizeof *list);
+        list = shadow_scratch_get(&t_idx_scratch, (size_t)prims * 3 * sizeof *list, 0);
         for (i = 0; list && i < prims; i++) {
             list[n++] = (uint16_t)(idx[0] - min_index);
             list[n++] = (uint16_t)(idx[i + 1] - min_index);
@@ -6620,7 +6719,7 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
         pt = D3DPT_TRIANGLELIST;
         break;
     case XPT_QUADLIST:
-        list = malloc((size_t)prims * 6 * sizeof *list);
+        list = shadow_scratch_get(&t_idx_scratch, (size_t)prims * 6 * sizeof *list, 0);
         for (i = 0; list && i < prims; i++) {
             const uint16_t *q = idx + i * 4;
             uint16_t a = (uint16_t)(q[0] - min_index), b = (uint16_t)(q[1] - min_index);
@@ -6632,7 +6731,7 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
         prims *= 2;
         break;
     case XPT_LINELOOP:
-        list = malloc(((size_t)count + 1) * sizeof *list);
+        list = shadow_scratch_get(&t_idx_scratch, ((size_t)count + 1) * sizeof *list, 0);
         for (i = 0; list && i < count; i++)
             list[i] = (uint16_t)(idx[i] - min_index);
         if (list)
@@ -6640,7 +6739,7 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
         break;
     default:
         if (min_index) {
-            list = malloc((size_t)count * sizeof *list);
+            list = shadow_scratch_get(&t_idx_scratch, (size_t)count * sizeof *list, 0);
             for (i = 0; list && i < count; i++)
                 list[i] = (uint16_t)(idx[i] - min_index);
         }
@@ -6657,15 +6756,12 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
                                       &failed);
     g_draw_first = NO_FIRST_VERTEX;
     if (failed) {
-        free(list);
         g_draws_failed++;
         return;
     }
     hr = host_DrawIndexedPrimitiveUP(
         g_shadow, pt, 0, vertices, prims, list ? list : idx, D3DFMT_INDEX16,
         expanded ? expanded : verts, host_stride);
-    free(list);
-    free(expanded);
     if (FAILED(hr))
         g_draws_failed++;
     else if (from_buffer)

@@ -38,6 +38,7 @@
 
 #include "recomp_config.h"
 #include "hle_settings.h"
+#include "input_bindings.h"
 #include "touch_controls.h"
 #include "platform/host_main.h"
 
@@ -173,18 +174,19 @@ Java_org_xboxrecomp_app_RecompActivity_nativeMenu(JNIEnv *env, jclass cls, jbool
 JNIEXPORT jstring JNICALL
 Java_org_xboxrecomp_app_RecompActivity_nativeSettings(JNIEnv *env, jclass cls)
 {
-    char path[1024], out[512];
+    char path[1024], ctl[512], out[1024];
     RecompSettings st;
 
     (void)cls;
     recomp_settings_defaults(&st);
     settings_file(path, sizeof path, &st);
+    recomp_controls_format_settings(ctl, sizeof ctl);
     snprintf(out, sizeof out,
              "fps_overlay=%d;frame_cap=%s;touch_controls=%s;touch_opacity=%.2f;"
-             "touch_scale=%.2f;widescreen=%d;resolution_scale=%d",
+             "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;%s",
              hle_fps_overlay(), hle_frame_cap(), recomp_touch_mode(),
              (double)recomp_touch_opacity(), (double)recomp_touch_scale(),
-             st.widescreen, st.resolution_scale);
+             st.widescreen, st.resolution_scale, ctl);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -198,6 +200,12 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
     int have_file;
 
     (void)cls;
+    if (recomp_controls_set_option(key, value)) {
+        fprintf(stderr, "[ANDROID] control %s = %s\n", key, value);
+        (*env)->ReleaseStringUTFChars(env, jkey, key);
+        (*env)->ReleaseStringUTFChars(env, jvalue, value);
+        return;
+    }
     recomp_settings_defaults(&st);
     have_file = settings_file(path, sizeof path, &st);
     if (!strcmp(key, "fps_overlay")) {
@@ -230,6 +238,36 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
     (*env)->ReleaseStringUTFChars(env, jvalue, value);
 }
 
+static void stage_adreno_driver(const char *files)
+{
+    const char *name = getenv("RECOMP_ADRENO_DRIVER");
+    const char *internal;
+    char src[1024], dst_dir[1024], dst[1024], dir_slash[1024], cmd[2200];
+
+    if (!name || !*name)
+        return;
+    snprintf(src, sizeof src, "%s/gpu_driver/%s", files, name);
+    if (access(src, R_OK) != 0) {
+        fprintf(stderr, "[ANDROID] RECOMP_ADRENO_DRIVER=%s not found at %s\n", name, src);
+        return;
+    }
+    internal = SDL_GetAndroidInternalStoragePath();
+    if (!internal || !*internal)
+        return;
+    snprintf(dst_dir, sizeof dst_dir, "%s/gpu_driver", internal);
+    mkdir(dst_dir, 0770);
+    snprintf(dst, sizeof dst, "%s/%s", dst_dir, name);
+    snprintf(cmd, sizeof cmd, "/system/bin/cp '%s' '%s'", src, dst);
+    if (system(cmd) != 0) {
+        fprintf(stderr, "[ANDROID] failed to stage custom Vulkan driver %s -> %s\n", src, dst);
+        return;
+    }
+    snprintf(dir_slash, sizeof dir_slash, "%s/", dst_dir);
+    setenv("RECOMP_ADRENO_DRIVER_DIR", dir_slash, 1);
+    setenv("RECOMP_ADRENO_DRIVER_NAME", name, 1);
+    fprintf(stderr, "[ANDROID] staged custom Vulkan driver %s -> %s%s\n", src, dir_slash, name);
+}
+
 __attribute__((visibility("default")))
 int SDL_main(int argc, char *argv[])
 {
@@ -246,6 +284,7 @@ int SDL_main(int argc, char *argv[])
     start_output(files);
     fprintf(stderr, "[ANDROID] files folder %s\n", files);
     read_switches(files);
+    stage_adreno_driver(files);
     default_dir("RECOMP_GAME_DIR", files, "game");
     default_dir("RECOMP_USER_DIR", files, "user");
     /* E: (\Device\Harddisk0\Partition1) is the game's own folder on a
@@ -274,12 +313,16 @@ int SDL_main(int argc, char *argv[])
              * cannot reach the internal one) is copied in first, since
              * Android loads code only from the app's internal folder. */
             char pushed[1024];
+            const char *src_lib = getenv("RECOMP_ANDROID_TITLE_LIB_SRC");
             snprintf(lib, sizeof lib, "%s/libgame.so", SDL_GetAndroidInternalStoragePath());
-            snprintf(pushed, sizeof pushed, "%s/libgame.so", files);
+            if (src_lib && *src_lib)
+                snprintf(pushed, sizeof pushed, "%s", src_lib);
+            else
+                snprintf(pushed, sizeof pushed, "%s/libgame.so", files);
             if (access(pushed, R_OK) == 0) {
                 char cmd[2200];
                 snprintf(cmd, sizeof cmd, "/system/bin/cp '%s' '%s'", pushed, lib);
-                fprintf(stderr, "[ANDROID] using the pushed %s\n", pushed);
+                fprintf(stderr, "[ANDROID] using selected title library %s\n", pushed);
                 if (system(cmd) != 0)
                     fprintf(stderr, "[ANDROID] could not copy it in\n");
             }

@@ -77,6 +77,7 @@ typedef struct {
      * loses the focus reports every button up. Main thread. */
     void (*on_mouse_motion)(void *user, float dx, float dy);
     void (*on_mouse_button)(void *user, int button, int down);
+    void (*on_mouse_wheel)(void *user, float dy);
     void *user;
 } host_window_callbacks;
 

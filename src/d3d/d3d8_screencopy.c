@@ -37,7 +37,13 @@ static struct {
     RhiDepthState  *depth;
     RhiRasterState *raster;
     unsigned long   copies;
+    unsigned long   frame_id;
 } g;
+
+void d3d8_ScreenCopyNewFrame(void)
+{
+    g.frame_id++;
+}
 
 /* Source pixel = destination pixel * scale + offset. Scale is one when the
  * sizes agree, which they do whenever a title reads back its whole screen;
@@ -215,6 +221,26 @@ HRESULT xbox_D3D8CopyFrontToTexture(IDirect3DTexture8 *dst)
 HRESULT xbox_D3D8CopyBackBufferRectToTexture(IDirect3DTexture8 *dst, const RECT *src,
                                              const POINT *at)
 {
+    static int rect_every = -1;
+
+    if (rect_every < 0) {
+        const char *v = getenv("RECOMP_RECT_SCREENCOPY_EVERY");
+#if defined(__ANDROID__)
+        rect_every = (v && atoi(v) > 0) ? atoi(v) : 2;
+#else
+        rect_every = (v && atoi(v) > 0) ? atoi(v) : 1;
+#endif
+    }
+    if (src)
+        d3d8_note_rect_screencopy();
+    /* On tile-based mobile GPUs (Adreno 650), mid-frame backbuffer rect copies
+     * (e.g. TS2 weapon viewfinders / handheld map) break the active Vulkan
+     * dynamic render pass and force a full GMEM store + reload. Refreshing an
+     * already-populated rect texture every 2nd frame (30 Hz) halves those
+     * flushes while keeping the viewfinder live. */
+    if (rect_every > 1 && dst && ((D3D8Texture *)dst)->screen_copy &&
+        (g.frame_id % (unsigned long)rect_every) != 0u)
+        return S_OK;
     return copy_to_texture(dst, src, at);
 }
 
@@ -235,21 +261,47 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
 
     if (!rhi_device_ready() || !tex || !tex->image || !back_w || !back_h)
         return E_INVALIDARG;
+
+    dst_image = tex->copy_image ? tex->copy_image : tex->image;
+
+    /* Fast path for full-frame copies (e.g. TS2's 3x/frame bloom & glow
+     * feedback passes): use the RHI's hardware copy/blit directly instead of
+     * opening a full-screen 3D render pass (which forces a LOAD_OP_LOAD +
+     * GMEM store on tile-based GPUs like Adreno 650). Falls back cleanly to
+     * the shader path on backends where format/size blit is unsupported. */
+    if (!src) {
+        RhiView *src_view = g_source_override ? g_source_override : d3d8_GetSceneView();
+        RhiImage *src_image = src_view ? rhi_view_image(src_view) : NULL;
+        if (src_image && rhi_image_copy(dst_image, src_image) == 0) {
+            g.copies++;
+            tex->screen_copy = TRUE;
+            return S_OK;
+        }
+    }
+
     if (!create())
         return E_FAIL;
 
-    dst_image = tex->copy_image ? tex->copy_image : tex->image;
-    memset(&rtvd, 0, sizeof rtvd);
-    rtvd.format = tex->host_format;
-    rtvd.dim = RHI_VIEW_DIM_2D;
-    rtv = rhi_view_create(dst_image, RHI_VIEW_RENDER_TARGET, &rtvd);
-    if (!rtv) {
-        static int said;
-        if (!said++)
-            fprintf(stderr, "D3D8 screen copy: the destination texture is not a render "
-                    "target; nothing copied\n");
-        return E_FAIL;
+    if (tex->copy_rtv && tex->copy_rtv_image != dst_image) {
+        rhi_view_destroy(tex->copy_rtv);
+        tex->copy_rtv = NULL;
+        tex->copy_rtv_image = NULL;
     }
+    if (!tex->copy_rtv) {
+        memset(&rtvd, 0, sizeof rtvd);
+        rtvd.format = tex->host_format;
+        rtvd.dim = RHI_VIEW_DIM_2D;
+        tex->copy_rtv = rhi_view_create(dst_image, RHI_VIEW_RENDER_TARGET, &rtvd);
+        if (!tex->copy_rtv) {
+            static int said;
+            if (!said++)
+                fprintf(stderr, "D3D8 screen copy: the destination texture is not a render "
+                        "target; nothing copied\n");
+            return E_FAIL;
+        }
+        tex->copy_rtv_image = dst_image;
+    }
+    rtv = tex->copy_rtv;
 
     rhi_output_save(&saved);
     probe_source(&saved, tex, back_w, back_h);
@@ -286,7 +338,6 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
 
         if (w <= 0 || h <= 0 || ax >= (LONG)tex->width || ay >= (LONG)tex->height) {
             rhi_output_restore(&saved);
-            rhi_view_destroy(rtv);
             return S_OK;                /* nothing of it lands in the texture */
         }
         if (ax < 0) { w += ax; ax = 0; }
@@ -331,7 +382,6 @@ static HRESULT copy_to_texture(IDirect3DTexture8 *dst, const RECT *src, const PO
         rhi_set_textures(9, 1, &none);
     }
     rhi_output_restore(&saved);
-    rhi_view_destroy(rtv);
     g.copies++;
     /* A draw sampling this is re-presenting the frame, and has to cover
      * the whole of it; see d3d8_draw_escapes_squeeze. */

@@ -116,6 +116,7 @@ typedef enum RecompWideMode {
  * said before. It matters to a NATIVE title too: the register is how the
  * renderer tells a 3D draw from a screen-space one in widescreen. */
 void           recomp_widescreen_title(RecompWideMode mode, int projection_register);
+void           recomp_widescreen_set_title_profile(int mode, int own_2d, int proj_reg);
 RecompWideMode recomp_widescreen_title_mode(void);
 /* The projection registers the title's project names after the first
  * (recomp_title_widescreen ... REGISTER 96 187), for a title whose vertex
@@ -126,6 +127,9 @@ int            recomp_widescreen_title_extra_registers(int *out, int max);
 /* Whether the title's project asked for the centre 2D policy by default
  * (recomp_title_widescreen ... CENTRE_2D); widescreen_2d overrides it. */
 int            recomp_widescreen_title_centre_2d(void);
+/* Whether the title lays its own 2D out for 16:9 (recomp_title_widescreen
+ * ... OWN_2D): the renderer never squeezes it, whatever widescreen_2d says. */
+int            recomp_widescreen_title_own_2d(void);
 /* Changes whenever the above is called, so a caller that keeps the
  * resolution below knows to ask again. */
 unsigned       recomp_widescreen_title_serial(void);
@@ -248,6 +252,8 @@ typedef struct RecompSettings {
     double touch_scale;         /* 0.5 .. 2.0 */
     char game_dir[512];         /* empty means beside the executable */
 
+    double fov;                 /* 0 = game default, or 45..120 degrees */
+    double weapon_fov;          /* 0 = game default, or 30..90 degrees */
     /* System Link (src/kernel/xbox_net_udp.c). */
     char syslink[8];            /* "off", "host", "join"; "udp" by hand only */
     char syslink_host[128];     /* join: the host's address or name, [:port] */
@@ -273,6 +279,13 @@ typedef struct RecompSettings {
 #define RECOMP_MOUSE_SENSITIVITY_DEFAULT 80
 #define RECOMP_MOUSE_SENSITIVITY_MIN     1
 #define RECOMP_MOUSE_SENSITIVITY_MAX     100
+#define RECOMP_FOV_MIN                   45.0
+#define RECOMP_FOV_MAX                   120.0
+#define RECOMP_WEAPON_FOV_MIN            30.0
+#define RECOMP_WEAPON_FOV_MAX            90.0
+
+double recomp_fov(void);
+double recomp_weapon_fov(void);
 
 void recomp_settings_defaults(RecompSettings *s);
 

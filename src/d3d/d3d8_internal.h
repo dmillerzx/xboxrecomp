@@ -55,7 +55,7 @@ void d3d8_SetTwoDSqueeze(BOOL on);
  * depth and stencil as asked, the scissor and viewport ignored. 0 done (or
  * nothing to do), -1 if the pass could not be made. */
 int  d3d8_clear_rects(RhiView *rtv, RhiView *dsv, UINT width, UINT height,
-                      const RhiRect *rects, UINT count, int color, int depth, int stencil,
+                      const RhiRect *rects, UINT count, uint32_t color_mask, int depth, int stencil,
                       const float rgba[4], float z, uint8_t stencil_value);
 void d3d8_clear_shutdown(void);
 
@@ -80,6 +80,8 @@ BOOL d3d8_draw_escapes_squeeze(const void *vertices, UINT stride, UINT count);
  * widescreen, by the title's placement (xbox_D3D8SetTwoDPlacement) or else
  * by d3d8_draw_escapes_squeeze. */
 void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count);
+void d3d8_note_rect_screencopy(void);
+void d3d8_ScreenCopyNewFrame(void);
 /* The scissor rectangle to draw with, if one is on (xbox_D3D8SetScissors). */
 BOOL                 d3d8_GetScissor(RhiRect *out);
 UINT                 d3d8_GetGuestHeight(void);
@@ -190,6 +192,8 @@ typedef struct D3D8Texture {
     BOOL                    screen_copy; /* the frame was copied into it (d3d8_screencopy.c) */
     RhiImage               *copy_image; /* optional high-resolution CopyRects sidecar */
     RhiView                *copy_srv;   /* sampled view of copy_image */
+    RhiView                *copy_rtv;   /* cached render-target view for screen_copy */
+    RhiImage               *copy_rtv_image; /* image copy_rtv was created from */
     UINT                    copy_scale; /* 0 until made, then the render-scale factor */
 } D3D8Texture;
 
@@ -422,6 +426,8 @@ void    d3d8_states_shutdown(void);
 
 /* Apply current D3D8 render states as D3D11 state objects */
 void    d3d8_states_apply(void);
+void    d3d8_states_mark_rs_dirty(void);
+void    d3d8_states_mark_sampler_dirty(DWORD stage);
 
 /* Create sampler state from TSS and apply to slot */
 void    d3d8_states_apply_sampler(DWORD stage);

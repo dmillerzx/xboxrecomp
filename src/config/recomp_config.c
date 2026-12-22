@@ -296,13 +296,15 @@ void recomp_settings_defaults(RecompSettings *s)
     s->hor_plus          = RECOMP_HOR_PLUS_AUTO;
     s->hor_plus_register = RECOMP_REGISTER_AUTO;
     snprintf(s->widescreen_2d, sizeof s->widescreen_2d, "auto");
-    s->anisotropy        = 1;
+    s->anisotropy        = 0;            /* off: the game's own filtering */
     s->fps_overlay       = 0;
     s->fullscreen        = 0;
     s->vrr               = 1;
     s->frame_interp      = 1;
     s->mouse_look        = 0;
     s->mouse_sensitivity = RECOMP_MOUSE_SENSITIVITY_DEFAULT;
+    s->fov               = 0.0;
+    s->weapon_fov        = 0.0;
 #if defined(__ANDROID__)
     snprintf(s->touch_controls, sizeof s->touch_controls, "auto");
 #else
@@ -368,8 +370,19 @@ int recomp_settings_read(const char *path, RecompSettings *s)
         }
         if ((v = from_table("widescreen_2d")) != NULL)
             snprintf(s->widescreen_2d, sizeof s->widescreen_2d, "%s", v);
+        if ((v = from_table("fov")) != NULL) {
+            double d = atof(v);
+            s->fov = d <= 0.0 ? 0.0 : (d < RECOMP_FOV_MIN ? RECOMP_FOV_MIN
+                                     : (d > RECOMP_FOV_MAX ? RECOMP_FOV_MAX : d));
+        }
+        if ((v = from_table("weapon_fov")) != NULL) {
+            double d = atof(v);
+            s->weapon_fov = d <= 0.0 ? 0.0
+                          : (d < RECOMP_WEAPON_FOV_MIN ? RECOMP_WEAPON_FOV_MIN
+                          : (d > RECOMP_WEAPON_FOV_MAX ? RECOMP_WEAPON_FOV_MAX : d));
+        }
         if ((v = from_table("anisotropy")) != NULL)
-            s->anisotropy = clamp_int(atoi(v), 1, 16);
+            s->anisotropy = clamp_int(atoi(v), 0, 16);
         if ((v = from_table("frame_cap")) != NULL)
             snprintf(s->frame_cap, sizeof s->frame_cap, "%s", v);
         if ((v = from_table("fps_overlay")) != NULL)
@@ -545,7 +558,12 @@ int recomp_settings_write(const char *path, const RecompSettings *s)
         "#\n"
         "# How far a movement pushes the stick, %d to %d; %d is the default, a\n"
         "# full push at %d mouse counts a second.  [RECOMP_MOUSE_SENSITIVITY]\n"
-        "mouse_sensitivity = %d\n",
+        "mouse_sensitivity = %d\n"
+        "\n"
+        "# World and held-weapon field of view (0 = game default).\n"
+        "#                                            [RECOMP_FOV / RECOMP_WEAPON_FOV]\n"
+        "fov = %g\n"
+        "weapon_fov = %g\n",
         s->resolution_scale, s->widescreen, hor_plus, reg,
         s->widescreen_2d[0] ? s->widescreen_2d : "auto",
         s->anisotropy, s->frame_cap[0] ? s->frame_cap : "adaptive", s->fps_overlay,
@@ -554,7 +572,8 @@ int recomp_settings_write(const char *path, const RecompSettings *s)
         RECOMP_MOUSE_SENSITIVITY_MIN, RECOMP_MOUSE_SENSITIVITY_MAX,
         RECOMP_MOUSE_SENSITIVITY_DEFAULT, 100000 / RECOMP_MOUSE_SENSITIVITY_DEFAULT,
         clamp_int(s->mouse_sensitivity, RECOMP_MOUSE_SENSITIVITY_MIN,
-                  RECOMP_MOUSE_SENSITIVITY_MAX));
+                  RECOMP_MOUSE_SENSITIVITY_MAX),
+        s->fov, s->weapon_fov);
 
     fprintf(f,
         "\n"
@@ -820,6 +839,17 @@ int recomp_widescreen_title_centre_2d(void)
     return RECOMP_TITLE_CENTRE_2D;
 }
 
+#ifndef RECOMP_TITLE_OWN_2D
+#define RECOMP_TITLE_OWN_2D 0
+#endif
+
+static int g_wide_own_2d = RECOMP_TITLE_OWN_2D;
+
+int recomp_widescreen_title_own_2d(void)
+{
+    return g_wide_own_2d;
+}
+
 int recomp_widescreen_title_extra_registers(int *out, int max)
 {
 #ifdef RECOMP_TITLE_EXTRA_PROJECTION_REGISTERS
@@ -856,6 +886,14 @@ void recomp_widescreen_title(RecompWideMode mode, int projection_register)
     g_wide_mode = mode;
     if (projection_register >= 0 && projection_register < VS_CONSTANTS)
         g_wide_register = projection_register;
+    g_wide_serial++;
+}
+
+void recomp_widescreen_set_title_profile(int mode, int own_2d, int proj_reg)
+{
+    g_wide_mode = (RecompWideMode)mode;
+    g_wide_own_2d = own_2d ? 1 : 0;
+    g_wide_register = proj_reg;
     g_wide_serial++;
 }
 
@@ -965,4 +1003,22 @@ int recomp_widescreen_guest_flag(void)
 {
     return recomp_widescreen_guest_flag_from(
         recomp_config_bool("RECOMP_WIDESCREEN", "widescreen", 0), g_wide_mode);
+}
+
+double recomp_fov(void)
+{
+    double d = recomp_config_float("RECOMP_FOV", "fov", 0.0);
+    if (d <= 0.0) return 0.0;
+    if (d < RECOMP_FOV_MIN) return RECOMP_FOV_MIN;
+    if (d > RECOMP_FOV_MAX) return RECOMP_FOV_MAX;
+    return d;
+}
+
+double recomp_weapon_fov(void)
+{
+    double d = recomp_config_float("RECOMP_WEAPON_FOV", "weapon_fov", 0.0);
+    if (d <= 0.0) return 0.0;
+    if (d < RECOMP_WEAPON_FOV_MIN) return RECOMP_WEAPON_FOV_MIN;
+    if (d > RECOMP_WEAPON_FOV_MAX) return RECOMP_WEAPON_FOV_MAX;
+    return d;
 }

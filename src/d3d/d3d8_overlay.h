@@ -38,6 +38,10 @@ extern "C" {
  * menu -- carries the line as it is now. Called on the presenting thread. */
 void d3d8_overlay_set_text(const char *text);
 
+/* Uploads any pending text update before the swap chain render pass opens so
+ * d3d8_overlay_present stays inside the same tile pass as display resolve. */
+void d3d8_overlay_prepare(void);
+
 /* Draws the line over `out` (the swap chain, w x h pixels) at the top-left
  * of the picture, which the display put at (pic_x, pic_y), pic_h pixels
  * tall; the glyphs are scaled with the picture, as they were when the line

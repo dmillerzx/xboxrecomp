@@ -36,28 +36,34 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
 
         g_policy_read = 1;
         g_policy.scale = 1;
+        g_policy.match_display = 0;
 
         if (v && *v) {
-            char *endp = NULL;
-            n = strtol(v, &endp, 10);
-            if (endp == v || (endp && *endp) || n < 1 || n > D3D8_DISPLAY_MAX_SCALE) {
-                fprintf(stderr, "D3D8 display: RECOMP_RES_SCALE=%s is not a whole "
-                        "number from 1 to %d; rendering at the guest's own size\n",
-                        v, D3D8_DISPLAY_MAX_SCALE);
-                n = 1;
+            if (strcmp(v, "display") == 0 || strcmp(v, "native") == 0 || strcmp(v, "0") == 0) {
+                g_policy.match_display = 1;
+                g_policy.scale = 0;
+            } else {
+                char *endp = NULL;
+                n = strtol(v, &endp, 10);
+                if (endp == v || (endp && *endp) || n < 1 || n > D3D8_DISPLAY_MAX_SCALE) {
+                    fprintf(stderr, "D3D8 display: RECOMP_RES_SCALE=%s is not display or a whole "
+                            "number from 1 to %d; rendering at the guest's own size\n",
+                            v, D3D8_DISPLAY_MAX_SCALE);
+                    n = 1;
+                }
+                g_policy.scale = (UINT)n;
             }
-            g_policy.scale = (UINT)n;
         }
 
-        g_policy.anisotropy = 1;
+        g_policy.anisotropy = 0;           /* off: the title's own filtering */
         v = recomp_config_lookup("RECOMP_ANISO", "anisotropy");
         if (v && *v) {
-            long a = strtol(v, NULL, 10);
+            long a = strcmp(v, "off") == 0 ? 0 : strtol(v, NULL, 10);
 
-            if (a < 1 || a > 16) {
-                fprintf(stderr, "D3D8 display: RECOMP_ANISO=%s is not a whole number "
-                        "from 1 to 16; leaving the title's own filtering\n", v);
-                a = 1;
+            if (a < 0 || a > 16) {
+                fprintf(stderr, "D3D8 display: RECOMP_ANISO=%s is not off or a whole "
+                        "number from 0 to 16; leaving the title's own filtering\n", v);
+                a = 0;
             }
             g_policy.anisotropy = (UINT)a;
         }
@@ -70,11 +76,12 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
         v = recomp_config_lookup("RECOMP_WIDESCREEN_2D", "widescreen_2d");
         /* auto -- what a new settings file says -- is the title's own
          * default: centre where its project declared CENTRE_2D. */
+        g_policy.side_2d = (v && strcmp(v, "side") == 0) ? 1 : 0;
         g_policy.centre_2d = (v && (strcmp(v, "centre") == 0 || strcmp(v, "center") == 0)) ||
                              ((!v || !*v || strcmp(v, "auto") == 0) &&
                               recomp_widescreen_title_centre_2d());
-        if (v && *v && !g_policy.centre_2d && strcmp(v, "auto") != 0)
-            fprintf(stderr, "D3D8 display: RECOMP_WIDESCREEN_2D=%s is neither auto nor "
+        if (v && *v && !g_policy.centre_2d && !g_policy.side_2d && strcmp(v, "auto") != 0)
+            fprintf(stderr, "D3D8 display: RECOMP_WIDESCREEN_2D=%s is neither auto, side, nor "
                     "centre; using auto\n", v);
 
         if (g_policy.widescreen) {
@@ -103,10 +110,12 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
                        "says so (recomp_title_widescreen) or hor_plus is set.";
             fprintf(stderr, "D3D8 display: widescreen, so the title's frame is presented "
                     "at 16:9. %s%s\n", what,
-                    g_policy.centre_2d ? " All 2D but whole-screen passes is kept at 4:3."
-                                       : "");
+                    recomp_widescreen_title_own_2d()
+                        ? " Its 2D is laid out for 16:9 by the title and left alone."
+                        : g_policy.centre_2d ? " All 2D but whole-screen passes is kept at 4:3."
+                                             : "");
         }
-        if (g_policy.anisotropy > 1)
+        if (g_policy.anisotropy >= 1)
             fprintf(stderr, "D3D8 display: anisotropic filtering forced to %ux where the "
                     "title filters linearly\n", g_policy.anisotropy);
     }
@@ -144,11 +153,18 @@ int d3d8_display_wide_now(void)
 
 /* Widescreen by what a frame draws (xbox_D3D8SetWideFramesAuto): whether
  * the frame in hand has drawn anything in perspective onto the screen. */
-static int g_auto_wide, g_frame_drew_3d;
+static int g_auto_wide, g_frame_drew_3d, g_prev_frame_drew_3d;
 
 void xbox_D3D8SetWideFramesAuto(BOOL on)
 {
     g_auto_wide = on ? 1 : 0;
+}
+
+static void (*g_frame_callback)(void);
+
+void xbox_D3D8SetFrameCallback(void (*fn)(void))
+{
+    g_frame_callback = fn;
 }
 
 void d3d8_display_note_3d_draw(void)
@@ -156,9 +172,17 @@ void d3d8_display_note_3d_draw(void)
     g_frame_drew_3d = 1;
 }
 
+int d3d8_display_had_3d(void)
+{
+    return g_frame_drew_3d || g_prev_frame_drew_3d;
+}
+
 void d3d8_display_frame_done(void)
 {
     int wide = d3d8_display_wide_now();
+
+    if (g_frame_callback)
+        g_frame_callback();
 
     g_frames++;
     if (g_title_said && d3d8_display_policy()->widescreen && wide != g_last_wide) {
@@ -173,6 +197,7 @@ void d3d8_display_frame_done(void)
         g_title_said = 1;
         g_title_narrow = g_frame_drew_3d && !g_title_says_narrow ? 0 : 1;
     }
+    g_prev_frame_drew_3d = g_frame_drew_3d;
     g_frame_drew_3d = 0;
 }
 
@@ -180,9 +205,40 @@ void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
                              UINT *scene_w, UINT *scene_h)
 {
     const D3D8DisplayPolicy *p = d3d8_display_policy();
+    UINT s = p->scale ? p->scale : 2u;
 
-    if (scene_w) *scene_w = guest_w * p->scale;
-    if (scene_h) *scene_h = guest_h * p->scale;
+    if (scene_w) *scene_w = guest_w * s;
+    if (scene_h) *scene_h = guest_h * s;
+}
+
+void d3d8_display_scene_size_for_display(UINT guest_w, UINT guest_h,
+                                         UINT disp_w, UINT disp_h,
+                                         UINT *scene_w, UINT *scene_h)
+{
+    const D3D8DisplayPolicy *p = d3d8_display_policy();
+
+    if (p->match_display && disp_w >= guest_w && disp_h >= guest_h) {
+        UINT shape_w = p->widescreen ? 16u : guest_w;
+        UINT shape_h = p->widescreen ? 9u  : guest_h;
+        D3D8DisplayFit fit = d3d8_display_fit(shape_w, shape_h, disp_w, disp_h);
+        UINT w = fit.w, h = fit.h;
+        /* Keep absurdly high-DPI phone panels bounded at 1440p max while
+         * preserving exact 1:1 on 720p/1080p/1440p displays. */
+        if (h > 1440u) {
+            w = (UINT)(((uint64_t)w * 1440u) / h);
+            h = 1440u;
+        }
+        w &= ~1u;
+        h &= ~1u;
+        if (w < guest_w) w = guest_w;
+        if (h < guest_h) h = guest_h;
+        fprintf(stderr, "D3D8 display: display-matched scene %ux%u (display %ux%u)\n",
+                w, h, disp_w, disp_h);
+        if (scene_w) *scene_w = w;
+        if (scene_h) *scene_h = h;
+        return;
+    }
+    d3d8_display_scene_size(guest_w, guest_h, scene_w, scene_h);
 }
 
 void d3d8_display_output_shape(UINT scene_w, UINT scene_h,
@@ -255,40 +311,45 @@ D3D8DisplayFit d3d8_display_fit(UINT shape_w, UINT shape_h, UINT bb_w, UINT bb_h
  * up. At a whole-number ratio with taps to match, this is the box filter
  * that makes the supersampling exact. */
 typedef struct {
-    float origin_x, origin_y, ratio_x, ratio_y;
-    float texel_x, texel_y, inv_taps, gamma;   /* gamma: 1 to look up the ramp */
+    float ndc_x0, ndc_y0, ndc_x1, ndc_y1;     /* p: fit rect in logical NDC */
+    float ratio_x, ratio_y, texel_x, texel_y; /* q: scene/fit ratio, 1/scene_wh */
+    float inv_taps, gamma, rot, pad;          /* r: 1/(TAPS*TAPS), gamma_on, rot_deg */
 } ResolveConstants;
 
 static const char kSource[] =
-    "cbuffer Resolve : register(b7) { float4 p; float4 q; };\n"
-    "struct VSOut { float4 pos : SV_Position; };\n"
+    "cbuffer Resolve : register(b7) { float4 p; float4 q; float4 r; };\n"
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VSOut vs_main(uint id : SV_VertexID) {\n"
-    "    float2 c = float2((id << 1) & 2, id & 2);\n"   /* one oversized triangle */
+    "    float2 c = float2(id & 1, id >> 1);\n"
+    "    float2 lp = float2(lerp(p.x, p.z, c.x), lerp(p.y, p.w, c.y));\n"
+    "    float2 rp = lp;\n"
+    "    if (r.z > 45.0 && r.z < 135.0)       rp = float2( lp.y, -lp.x);\n"
+    "    else if (r.z > 135.0 && r.z < 225.0) rp = float2(-lp.x, -lp.y);\n"
+    "    else if (r.z > 225.0)                rp = float2(-lp.y,  lp.x);\n"
     "    VSOut o;\n"
-    "    o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+    "    o.pos = float4(rp, 0, 1);\n"
+    "    o.uv  = c;\n"
     "    return o;\n"
     "}\n"
     "Texture2D<float4> scene : register(t9);\n"
     "Texture2D<float4> ramp : register(t10);\n"
     "SamplerState smp : register(s9);\n"
     "float4 ps_main(VSOut i) : SV_Target {\n"
-    /* The footprint's corner: SV_Position is the pixel's centre (x + 0.5),
-     * and the taps below already step to their own centres, so counting
-     * from the centre put every tap half an output pixel right and down --
-     * at scale 1 the presented frame was each 2x2 block of the scene
-     * averaged, a half-pixel blur, and at 2x the box filter read the wrong
-     * four texels. */
-    "    float2 base = (i.pos.xy - 0.5 - p.xy) * p.zw;\n"
-    "    float2 step = p.zw / TAPS;\n"
+    "#if TAPS == 1\n"
+    "    float4 c = scene.SampleLevel(smp, i.uv, 0);\n"
+    "#else\n"
+    "    float2 base = i.uv / q.zw - 0.5 * q.xy;\n"
+    "    float2 step = q.xy / TAPS;\n"
     "    float4 sum = 0;\n"
     "    [unroll] for (int y = 0; y < TAPS; y++)\n"
     "        [unroll] for (int x = 0; x < TAPS; x++)\n"
     "            sum += scene.SampleLevel(smp,\n"
-    "                       (base + (float2(x, y) + 0.5) * step) * q.xy, 0);\n"
-    "    float4 c = sum * q.z;\n"
+    "                       (base + (float2(x, y) + 0.5) * step) * q.zw, 0);\n"
+    "    float4 c = sum * r.x;\n"
+    "#endif\n"
     /* The title's gamma ramp (d3d8_display_set_gamma), as the console's DAC
      * applies it at scan-out: each channel looked up in its own column. */
-    "    if (q.w > 0.5) {\n"
+    "    if (r.y > 0.5) {\n"
     "        int3 k = int3(saturate(c.rgb) * 255.0 + 0.5);\n"
     "        c.rgb = float3(ramp.Load(int3(k.r, 0, 0)).r, ramp.Load(int3(k.g, 0, 0)).g,\n"
     "                       ramp.Load(int3(k.b, 0, 0)).b);\n"
@@ -471,8 +532,11 @@ HRESULT d3d8_display_resolve(RhiView *scene, UINT scene_w, UINT scene_h,
 {
     RhiOutputState saved;
     RhiViewport vp;
+    RhiImageDesc out_desc;
     float blend_factor[4] = { 1, 1, 1, 1 };
     UINT taps;
+    uint32_t rot, phys_w, phys_h, log_w, log_h;
+    int full_cover;
     void *mapped;
 
     if (!scene || !out || !fit.w || !fit.h || !scene_h)
@@ -488,40 +552,55 @@ HRESULT d3d8_display_resolve(RhiView *scene, UINT scene_w, UINT scene_h,
     if (taps > 8) taps = 8;
     if (!create(taps)) return E_FAIL;
 
+    rot = rhi_swapchain_transform();
+    rhi_image_get_desc(rhi_view_image(out), &out_desc);
+    phys_w = out_desc.width  ? out_desc.width  : (fit.x * 2 + fit.w);
+    phys_h = out_desc.height ? out_desc.height : (fit.y * 2 + fit.h);
+    log_w  = (rot == 90u || rot == 270u) ? phys_h : phys_w;
+    log_h  = (rot == 90u || rot == 270u) ? phys_w : phys_h;
+    if (!log_w) log_w = fit.w;
+    if (!log_h) log_h = fit.h;
+    full_cover = (fit.x == 0 && fit.y == 0 && fit.w >= log_w && fit.h >= log_h);
+
     rhi_output_save(&saved);
 
     if ((mapped = rhi_buffer_map(g.cb, RHI_MAP_WRITE_DISCARD)) != NULL) {
         ResolveConstants c;
-        c.origin_x = (float)fit.x;
-        c.origin_y = (float)fit.y;
+        c.ndc_x0  = -1.0f + 2.0f * (float)fit.x / (float)log_w;
+        c.ndc_y0  =  1.0f - 2.0f * (float)fit.y / (float)log_h;
+        c.ndc_x1  = -1.0f + 2.0f * (float)(fit.x + fit.w) / (float)log_w;
+        c.ndc_y1  =  1.0f - 2.0f * (float)(fit.y + fit.h) / (float)log_h;
         c.ratio_x = (float)scene_w / (float)fit.w;
         c.ratio_y = (float)scene_h / (float)fit.h;
         c.texel_x = 1.0f / (float)scene_w;
         c.texel_y = 1.0f / (float)scene_h;
         c.inv_taps = 1.0f / (float)(taps * taps);
-        c.gamma = gamma_ready() ? 1.0f : 0.0f;
+        c.gamma   = gamma_ready() ? 1.0f : 0.0f;
+        c.rot     = (float)rot;
+        c.pad     = 0.0f;
         memcpy(mapped, &c, sizeof c);
         rhi_buffer_unmap(g.cb);
     }
 
-    vp.x = (float)fit.x;
-    vp.y = (float)fit.y;
-    vp.width = (float)fit.w;
-    vp.height = (float)fit.h;
+    vp.x = 0.0f;
+    vp.y = 0.0f;
+    vp.width = (float)phys_w;
+    vp.height = (float)phys_h;
     vp.min_depth = 0.0f;
     vp.max_depth = 1.0f;
     rhi_set_render_target(out, NULL);
-    /* The bars. Cheaper than tracking whether the window changed shape,
-     * and it costs one clear of a buffer that is about to be presented. */
-    {
+    /* Clear only when pillarbox/letterbox bars are visible; full-screen 16:9
+     * frames overwrite every swapchain pixel and use LOAD_OP_DONT_CARE. */
+    if (!full_cover) {
         float black[4] = { 0, 0, 0, 1 };
         rhi_clear_color(out, black);
     }
     rhi_set_viewports(1, &vp);
     rhi_set_vertex_layout(NULL);
-    rhi_set_topology(RHI_TOPOLOGY_TRIANGLES);
+    rhi_set_topology(RHI_TOPOLOGY_TRIANGLE_STRIP);
     rhi_set_shader(RHI_STAGE_VERTEX, g.vs);
     rhi_set_shader(RHI_STAGE_PIXEL, g.ps);
+    rhi_set_uniform_buffers(RHI_STAGE_VERTEX, 7, 1, &g.cb);
     rhi_set_uniform_buffers(RHI_STAGE_PIXEL, 7, 1, &g.cb);
     rhi_set_textures(9, 1, &scene);
     rhi_set_textures(10, 1, g_gamma.on ? &g.ramp_view : &scene);   /* bound either way */
@@ -529,7 +608,7 @@ HRESULT d3d8_display_resolve(RhiView *scene, UINT scene_w, UINT scene_h,
     rhi_set_blend_state(g.blend, blend_factor, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
     rhi_set_raster_state(g.raster);
-    rhi_draw(3, 0);
+    rhi_draw(4, 0);
 
     /* The scene must not stay bound as a shader input: it is the render
      * target again as soon as the next frame starts. */

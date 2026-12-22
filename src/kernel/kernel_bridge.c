@@ -3319,11 +3319,22 @@ static void kernel_nic_tick(void)
 {
     static unsigned n;
     int claimed;
+    int held = 0;
 
     xbox_NicTick();
     if (!xbox_NicIrqPending() || !xbox_GetConnectedInterrupt(NIC_VECTOR))
         return;
+    /* Non-blocking System Link wake: if a guest thread holds the guest lock
+     * mid-frame (e.g. ARM64 draw/shader compile), defer the level-triggered
+     * NIC IRQ to the next tick instead of stalling the timer thread 100 ms. */
+    if (xbox_GuestLockOn()) {
+        held = xbox_GuestLockTryEnter();
+        if (!held)
+            return;
+    }
     claimed = kernel_raise_interrupt(NIC_VECTOR);
+    if (held)
+        xbox_GuestLockLeave();
     if (n++ < 3) {
         fprintf(stderr, "  [NIC] interrupt -> ISR %s\n",
                 claimed < 0 ? "not callable" :
@@ -3861,14 +3872,29 @@ static const char* bridge_get_xbox_path(uint32_t obj_attrs_va)
     buf_va = BRIDGE_MEM32(ansi_str_va + 4);
     if (!buf_va) return NULL;
     /* XDK directory searches pass a counted prefix of "directory\\*".
-     * The byte after Length need not be NUL or part of the object name. */
-    static RECOMP_TLS char path[65536];
+     * The byte after Length need not be NUL or part of the object name.
+     * Keep the common TLS scratch small (1 KB) and fall back to heap only for
+     * oversized paths so libmain.so stays well within Bionic's static TLS reserve. */
+    static RECOMP_TLS char small_path[1024];
+    static RECOMP_TLS char *dyn_path = NULL;
+    static RECOMP_TLS size_t dyn_cap = 0;
     uint16_t length=BRIDGE_MEM16(ansi_str_va);
     if(length>BRIDGE_MEM16(ansi_str_va+2)) return NULL;
     /* Length <= MaximumLength says the string is self-consistent; it does not
      * say the buffer it names is inside the mapping. Without this, a string
      * near the top of guest memory reads up to 64 KB off the end. */
     if (length && !bridge_va_mapped(buf_va, length)) return NULL;
+    char *path = small_path;
+    if ((size_t)length >= sizeof(small_path)) {
+        size_t need = (size_t)length + 1u;
+        if (need > dyn_cap) {
+            char *nb = (char *)realloc(dyn_path, need);
+            if (!nb) return NULL;
+            dyn_path = nb;
+            dyn_cap = need;
+        }
+        path = dyn_path;
+    }
     memcpy(path,XBOX_TO_NATIVE(buf_va),length);
     path[length]='\0';
     return path;

@@ -379,6 +379,9 @@ int         rhi_swapchain_readback(void *dst, uint32_t dst_pitch,
  * with interval 0). Takes effect at the next present; call it from the
  * thread that presents. */
 void        rhi_swapchain_set_vrr(int on);
+/* Degrees clockwise (0, 90, 180, 270) that the display engine rotates the
+ * swap chain image at scan-out (Android pre-rotation). 0 on desktops. */
+uint32_t    rhi_swapchain_transform(void);
 
 /* Buffers */
 RhiBuffer *rhi_buffer_create(const RhiBufferDesc *desc, const void *initial);

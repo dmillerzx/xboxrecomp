@@ -118,6 +118,12 @@ if(XBOXRECOMP_VULKAN)
     elseif(APPLE)
         target_compile_definitions(xbox_d3d8 PRIVATE VK_USE_PLATFORM_METAL_EXT)
     endif()
+    set(XBOXRECOMP_ADRENOTOOLS_DIR "" CACHE PATH "Path to libadrenotools source for Android custom Vulkan driver loading")
+    if(ANDROID AND XBOXRECOMP_ADRENOTOOLS_DIR AND EXISTS "${XBOXRECOMP_ADRENOTOOLS_DIR}/CMakeLists.txt")
+        add_subdirectory("${XBOXRECOMP_ADRENOTOOLS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/adrenotools" EXCLUDE_FROM_ALL)
+        target_link_libraries(xbox_d3d8 PRIVATE adrenotools)
+        target_compile_definitions(xbox_d3d8 PRIVATE RHI_HAVE_ADRENOTOOLS=1)
+    endif()
     # Where the build found the compiler, as the last place to look. Not on
     # Android, where it is the APK's own library, found by name.
     if(ANDROID)

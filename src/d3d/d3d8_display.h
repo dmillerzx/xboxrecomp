@@ -26,6 +26,7 @@
  */
 typedef struct D3D8DisplayPolicy {
     UINT scale;
+    int  match_display;
     /* RECOMP_WIDESCREEN: the console is 16:9, and the title's frame is
      * therefore anamorphic -- authored squeezed, to be stretched back out
      * by the display. Only true of a title with a 16:9 mode of its own,
@@ -42,6 +43,7 @@ typedef struct D3D8DisplayPolicy {
      * which suits a title whose backdrops are separate from its HUD and
      * leaves seams in one that composes its menus from both. */
     int  centre_2d;
+    int  side_2d;
     /* RECOMP_ANISO=<1..16>, the anisotropy to force on textures the title
      * already filters linearly. 1 leaves every sampler as the title asked
      * for it. */
@@ -59,11 +61,16 @@ int  d3d8_display_wide_now(void);
 void d3d8_display_frame_done(void);
 /* A draw in perspective onto the screen, for xbox_D3D8SetWideFramesAuto. */
 void d3d8_display_note_3d_draw(void);
+/* True when the current or previous frame drew 3D perspective geometry. */
+int  d3d8_display_had_3d(void);
 
 /* The size the scene is rendered at, for a guest presenting at guest_w by
  * guest_h. Equal to the guest's own size when nothing is scaled. */
 void d3d8_display_scene_size(UINT guest_w, UINT guest_h,
                              UINT *scene_w, UINT *scene_h);
+void d3d8_display_scene_size_for_display(UINT guest_w, UINT guest_h,
+                                         UINT disp_w, UINT disp_h,
+                                         UINT *scene_w, UINT *scene_h);
 
 /* Where the scene lands inside a back buffer of bb_w by bb_h: the largest
  * centred rectangle with the scene's own shape. Equal to the whole buffer

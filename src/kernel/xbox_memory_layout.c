@@ -1909,6 +1909,18 @@ int xbox_GuestLockDrop(void)
  * Returns 1 if the lock was taken (pair with xbox_GuestLockLeave), 0 if the
  * lock is off or the bound passed. Recursive: a thread that already holds it
  * gets it at once. */
+int xbox_GuestLockTryEnter(void)
+{
+    if (!xbox_GuestLockOn() || !g_guest_cs_ready)
+        return 0;
+    if (TryEnterCriticalSection(&g_guest_cs)) {
+        if (g_guest_depth++ == 0)
+            guest_took();
+        return 1;
+    }
+    return 0;
+}
+
 int xbox_GuestLockEnterTimed(DWORD ms)
 {
     ULONGLONG deadline;
@@ -3189,8 +3201,8 @@ typedef struct {
     jmp_buf   native;
 } recomp_jmp_slot;
 
-static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
-static RECOMP_TLS int             s_jmp_used;
+static RECOMP_TLS recomp_jmp_slot *s_jmp;
+static RECOMP_TLS int              s_jmp_used;
 
 /* A native address on the current stack: this frame's, which sits just below
  * the caller's setjmp. Taken as an integer so it is never dereferenced. */
@@ -3258,6 +3270,11 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
     int i;
 
+    if (!s_jmp) {
+        s_jmp = (recomp_jmp_slot *)calloc(RECOMP_JMPBUF_SLOTS, sizeof(*s_jmp));
+        if (!s_jmp)
+            abort();
+    }
     for (i = 0; i < s_jmp_used; i++)
         if (s_jmp[i].buf_va == buf_va) {
             s_jmp[i].stack = recomp_native_sp();
@@ -3275,6 +3292,8 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
     const uint8_t *mem = (const uint8_t *)g_memory_offset;
     int i;
 
+    if (!s_jmp)
+        return 0;
     for (i = s_jmp_used - 1; i >= 0; i--) {
         if (s_jmp[i].buf_va != buf_va)
             continue;

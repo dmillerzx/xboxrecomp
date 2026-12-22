@@ -78,7 +78,7 @@ typedef struct {
     uint32_t           va, data, format, size;   /* guest identity */
     IDirect3DTexture8 *host;
     uint32_t           checksum;
-    unsigned long      checked_swap, used_swap;
+    unsigned long      checked_swap, used_swap, created_swap;
     /* The cheap check (texel_sample) and the frame of the last full one;
      * see texels_changed. */
     uint32_t           quick;
@@ -92,7 +92,10 @@ typedef struct {
      * (FB_DEPTH), so the content comes from the host's frame or its depth,
      * refreshed when it is bound after the screen changed. */
     int                framebuffer;
+    uint32_t           fb_w, fb_h, fb_fmt;
     unsigned long      screen_copied;   /* hle_d3d8_screen_changes() at the copy */
+    unsigned long      screen_clears;   /* hle_d3d8_screen_clears() at the copy */
+    unsigned long      copied_draws;    /* screen draws since clear at the copy */
     unsigned long      drawn_swap;      /* a rendered surface: last made the target */
     /* P8: the host texture holds the texels expanded through a palette, and
      * this is the checksum of that palette (0: not known, bake again). */
@@ -491,7 +494,9 @@ static int texels_changed(texture_entry *e, const texture_layout *t,
         const char *v = getenv("RECOMP_HLE_D3D8_TEX_FULL_EVERY");
         full_every = v && atoi(v) > 0 ? atoi(v) : 8;
     }
-    if (quick == e->quick && now - e->full_swap < (unsigned long)full_every)
+    if (quick == e->quick &&
+        now - e->created_swap >= (unsigned long)full_every &&
+        now - e->full_swap < (unsigned long)full_every)
         return 0;
     e->quick = quick;
     e->full_swap = now;
@@ -827,7 +832,8 @@ static IDirect3DTexture8 *framebuffer_texture(IDirect3DDevice8 *dev, uint32_t va
 
     for (i = 0; i < g_texture_count; i++) {
         texture_entry *c = &g_textures[i];
-        if (c->host && c->va == va && c->framebuffer == source) {
+        if (c->host && c->framebuffer == source &&
+            c->fb_w == t->width && c->fb_h == t->height && c->fb_fmt == t->fmt) {
             e = c;
             break;
         }
@@ -846,6 +852,9 @@ static IDirect3DTexture8 *framebuffer_texture(IDirect3DDevice8 *dev, uint32_t va
         e->va = va;
         e->rendered = 1;
         e->framebuffer = source;
+        e->fb_w = t->width;
+        e->fb_h = t->height;
+        e->fb_fmt = t->fmt;
         fprintf(stderr, "[HLE-D3D8] the title binds its own %s as a texture "
                 "0x%08X (%ux%u, format 0x%02X, data 0x%08X); filling it from the "
                 "host's\n", source == FB_DEPTH ? "depth buffer" : "frame", va,
@@ -865,13 +874,45 @@ static IDirect3DTexture8 *framebuffer_texture(IDirect3DDevice8 *dev, uint32_t va
      * is drawn, and again in the composite that follows the world; copied
      * once, the composite read the empty first-half screen and painted the
      * race black. A title that binds it several times with no drawing in
-     * between still pays for one copy. */
+     * between still pays for one copy.
+     *
+     * On tile-based mobile GPUs (Adreno 650), TSFP/TS2 bind multiple 640x480
+     * framebuffer aliases across 8-10 consecutive post-process / distortion /
+     * bloom draws per frame; each copy breaks the 1080p dynamic render pass
+     * and forces a full GMEM store+reload. With RECOMP_FB_COPY_COALESCE=1
+     * (default on Android), we share the host copy across same-shape aliases
+     * and coalesce consecutive post-world copies in the same frame, while
+     * still recopying on a new swap, after any screen clear (split-screen /
+     * Forza), or if the earlier copy captured a pre-world screen (< 8 draws). */
     {
         extern unsigned long hle_d3d8_screen_changes(void);
+        extern unsigned long hle_d3d8_screen_clears(void);
+        extern unsigned long hle_d3d8_screen_draws_since_clear(void);
+        static int coalesce = -1;
         unsigned long changes = hle_d3d8_screen_changes();
-        if (e->checked_swap != now || e->screen_copied != changes) {
+        unsigned long clears = hle_d3d8_screen_clears();
+        unsigned long draws = hle_d3d8_screen_draws_since_clear();
+        int need_copy;
+
+        if (coalesce < 0) {
+#if defined(__ANDROID__)
+            coalesce = xbox_EnvSwitch("RECOMP_FB_COPY_COALESCE", 1);
+#else
+            coalesce = xbox_EnvSwitch("RECOMP_FB_COPY_COALESCE", 0);
+#endif
+        }
+        if (!coalesce) {
+            need_copy = (e->checked_swap != now || e->screen_copied != changes);
+        } else {
+            need_copy = (e->checked_swap != now) ||
+                        (e->screen_clears != clears) ||
+                        (e->screen_copied != changes && e->copied_draws < 8u && draws >= 8u);
+        }
+        if (need_copy) {
             e->checked_swap = now;
             e->screen_copied = changes;
+            e->screen_clears = clears;
+            e->copied_draws = draws;
             if (source == FB_DEPTH) {
                 host_CopyDepthToTexture(e->host);
             } else {
@@ -1086,7 +1127,7 @@ static IDirect3DTexture8 *host_texture(IDirect3DDevice8 *dev, uint32_t va)
      * which is a periodic spike rather than a cost spread across frames.
      * texels_changed keeps each texture's phase from here on. */
     e->full_swap = now - ((va >> 5) ^ (data >> 12)) % 8u;
-    e->checked_swap = e->used_swap = now;
+    e->created_swap = e->checked_swap = e->used_swap = now;
     e->p8 = t.fmt == XFMT_P8;
     e->pal_sum = 0;
     upload(e->host, &t);
@@ -1496,8 +1537,8 @@ static IDirect3DCubeTexture8 *bound_cube(uint32_t va)
 static struct {
     uint32_t va, data, format;
     IDirect3DCubeTexture8 *host;    /* NULL: the host refused it, do not retry */
-    uint32_t checksum;
-    unsigned long checked_swap;
+    uint32_t checksum, quick;
+    unsigned long checked_swap, created_swap;
 } g_static_cubes[STATIC_CUBE_CACHE];
 static int g_static_cube_count;
 static unsigned long g_static_cube_uploads, g_static_cube_reuploads, g_static_cube_full;
@@ -1511,6 +1552,23 @@ static uint32_t cube_chain_bytes(uint32_t fmt, uint32_t edge, uint32_t levels)
         chain += d3d8_row_pitch((D3DFORMAT)fmt, level_dim(edge, l)) *
                  level_rows(fmt, level_dim(edge, l));
     return chain;
+}
+
+static uint32_t cube_quick_sample(uint32_t phys, uint32_t n)
+{
+    const uint8_t *p = (const uint8_t *)HLE_PTR(CONTIG_BASE + phys);
+    uint32_t h = 0x811C9DC5u, step, i;
+
+    if (n < 4u)
+        return n ? p[0] : 0u;
+    step = n / 5u;
+    if (!step) step = 1u;
+    for (i = 0; i < 5u && i * step + 4u <= n; i++) {
+        uint32_t w;
+        memcpy(&w, p + i * step, 4u);
+        h = (h ^ w) * 16777619u;
+    }
+    return h;
 }
 
 static uint32_t guest_bytes_hash(uint32_t phys, uint32_t n)
@@ -1563,8 +1621,8 @@ static void upload_static_cube(IDirect3DCubeTexture8 *host, uint32_t phys, uint3
 static IDirect3DCubeTexture8 *static_cube(IDirect3DDevice8 *dev, uint32_t va)
 {
     static int full_every = -1;
-    uint32_t common = HLE_MEM32(va + 0), data = HLE_MEM32(va + 4);
-    uint32_t format = HLE_MEM32(va + 12), size = HLE_MEM32(va + 16);
+    uint32_t common = obj_field(va, 0), data = obj_field(va, 4);
+    uint32_t format = obj_field(va, 12), size = obj_field(va, 16);
     uint32_t fmt = (format >> 8) & 0xFF, levels = (format >> 16) & 0xF;
     uint32_t edge = 1u << ((format >> 20) & 0xF);
     uint32_t phys = data & 0x0FFFFFFFu, chain, stride, total;
@@ -1590,10 +1648,15 @@ static IDirect3DCubeTexture8 *static_cube(IDirect3DDevice8 *dev, uint32_t va)
             break;
     if (i < g_static_cube_count) {
         IDirect3DCubeTexture8 *host = g_static_cubes[i].host;
+        uint32_t quick = cube_quick_sample(phys, total);
 
-        if (host && now - g_static_cubes[i].checked_swap >= (unsigned long)full_every) {
+        if (host && (quick != g_static_cubes[i].quick ||
+                     (now != g_static_cubes[i].checked_swap &&
+                      (now - g_static_cubes[i].created_swap < (unsigned long)full_every ||
+                       now - g_static_cubes[i].checked_swap >= (unsigned long)full_every)))) {
             uint32_t sum = guest_bytes_hash(phys, total);
 
+            g_static_cubes[i].quick = quick;
             g_static_cubes[i].checked_swap = now;
             if (sum != g_static_cubes[i].checksum) {
                 g_static_cubes[i].checksum = sum;
@@ -1613,7 +1676,8 @@ static IDirect3DCubeTexture8 *static_cube(IDirect3DDevice8 *dev, uint32_t va)
     g_static_cubes[i].va = va;
     g_static_cubes[i].data = data;
     g_static_cubes[i].format = format;
-    g_static_cubes[i].checked_swap = now;
+    g_static_cubes[i].created_swap = g_static_cubes[i].checked_swap = now;
+    g_static_cubes[i].quick = cube_quick_sample(phys, total);
     g_static_cubes[i].checksum = guest_bytes_hash(phys, total);
     g_static_cube_count++;
     if (FAILED(host_CreateCubeTexture(dev, edge, levels, 0, (D3DFORMAT)fmt,
@@ -1904,6 +1968,7 @@ static int lazy_textures_on(void)
 #define TEX_QUEUE 32u
 static struct { uint32_t lo, hi, mask, tex[MAX_STAGES]; } g_tex_q[TEX_QUEUE];
 static uint32_t g_tex_n;
+uint32_t g_hle_tex_queue_n;
 static unsigned long g_tex_by_walk;
 
 static void tex_queue_apply(uint32_t i)
@@ -1923,6 +1988,7 @@ void hle_d3d8_texture_queue_flush(void)
     for (i = 0; i < g_tex_n; i++)
         tex_queue_apply(i);
     g_tex_n = 0;
+    g_hle_tex_queue_n = 0;
 }
 
 /* The walk has reached addr: the binds held for a span holding it are made
@@ -1942,6 +2008,7 @@ void hle_d3d8_texture_queue_reach(uint32_t addr)
     for (k = 0; k <= i; k++)
         tex_queue_apply(k);
     g_tex_n -= i + 1u;
+    g_hle_tex_queue_n = g_tex_n;
     memmove(&g_tex_q[0], &g_tex_q[i + 1u], g_tex_n * sizeof g_tex_q[0]);
 }
 
@@ -1961,6 +2028,7 @@ int hle_d3d8_texture_queue_span(uint32_t lo, uint32_t hi)
     for (stage = 0; stage < MAX_STAGES; stage++)
         g_tex_q[g_tex_n].tex[stage] = g_pending_texture[stage];
     g_tex_n++;
+    g_hle_tex_queue_n = g_tex_n;
     g_tex_by_walk++;
     g_pending_mask = 0;
     return 1;
@@ -2078,7 +2146,32 @@ void hle_d3d8_texture_by_state(uint32_t stage, uint32_t data, uint32_t format)
 
         if (!hle_d3d8_shadow_device() || stage >= 4u)
             return;
-        for (i = 0; i < g_texture_count; i++) {
+        if (format & FORMAT_CUBEMAP) {
+            for (i = 0; i < g_cube_count; i++) {
+                if (g_cubes[i].host && g_cubes[i].va && !is_synth(g_cubes[i].va) &&
+                    g_cubes[i].data == data && g_cubes[i].format == format &&
+                    HLE_MEM32(g_cubes[i].va + 4) == data &&
+                    HLE_MEM32(g_cubes[i].va + 12) == format) {
+                    va = g_cubes[i].va;
+                    break;
+                }
+            }
+            for (i = 0; !va && i < g_static_cube_count; i++) {
+                if (g_static_cubes[i].host && g_static_cubes[i].va &&
+                    g_static_cubes[i].data == data && g_static_cubes[i].format == format) {
+                    if (is_synth(g_static_cubes[i].va) ||
+                        (HLE_MEM32(g_static_cubes[i].va + 4) == data &&
+                         HLE_MEM32(g_static_cubes[i].va + 12) == format)) {
+                        va = g_static_cubes[i].va;
+                        break;
+                    }
+                }
+            }
+            if (!va && !d3d8_format_is_linear((D3DFORMAT)((format >> 8) & 0xFFu)) &&
+                ((format >> 4) & 0xFu) == 2u)
+                va = synth_key(data, format);
+        }
+        for (i = 0; !va && i < g_texture_count; i++) {
             texture_entry *c = &g_textures[i];
             if (c->host && c->va && !is_synth(c->va) && c->data == data &&
                 c->format == format &&
@@ -2163,7 +2256,7 @@ static void shadow_set_texture(uint32_t stage, uint32_t texture)
 
             if (static_cubes < 0)
                 static_cubes = xbox_EnvSwitch("RECOMP_HLE_D3D8_STATIC_CUBES", 1);
-            if (!cube && static_cubes && !is_synth(texture))
+            if (!cube && static_cubes)
                 cube = static_cube(dev, texture);
 
             if (cube) {

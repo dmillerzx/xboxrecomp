@@ -57,13 +57,18 @@ typedef struct {
 static const char kShaderSource[] =
     "cbuffer Overlay : register(b7) {\n"
     "    float4 rect;        // x, y, w, h in clip space\n"
-    "    float4 size;        // texture width, height\n"
+    "    float4 size;        // texture width, height, rot_deg, 0\n"
     "};\n"
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "VSOut vs_main(uint id : SV_VertexID) {\n"
     "    float2 c = float2(id & 1, id >> 1);\n"   /* 0,0  1,0  0,1  1,1 */
+    "    float2 lp = float2(rect.x + c.x * rect.z, rect.y - c.y * rect.w);\n"
+    "    float2 rp = lp;\n"
+    "    if (size.z > 45.0 && size.z < 135.0)       rp = float2( lp.y, -lp.x);\n"
+    "    else if (size.z > 135.0 && size.z < 225.0) rp = float2(-lp.x, -lp.y);\n"
+    "    else if (size.z > 225.0)                   rp = float2(-lp.y,  lp.x);\n"
     "    VSOut o;\n"
-    "    o.pos = float4(rect.x + c.x * rect.z, rect.y - c.y * rect.w, 0, 1);\n"
+    "    o.pos = float4(rp, 0, 1);\n"
     "    o.uv  = c * size.xy;\n"
     "    return o;\n"
     "}\n"
@@ -373,6 +378,14 @@ void d3d8_overlay_set_text(const char *text)
     snprintf(g_want, sizeof g_want, "%s", text ? text : "");
 }
 
+void d3d8_overlay_prepare(void)
+{
+    if (!g_want[0])
+        return;
+    if (overlay_create())
+        (void)overlay_set_text(g_want);
+}
+
 void d3d8_overlay_present(RhiView *out, unsigned width, unsigned height,
                           unsigned pic_x, unsigned pic_y, unsigned pic_h)
 {
@@ -402,15 +415,19 @@ void d3d8_overlay_present(RhiView *out, unsigned width, unsigned height,
     c.h =  2.0f * (float)(OVERLAY_H * scale) / (float)height;
     c.tex_w = (float)g.text_w;
     c.tex_h = (float)OVERLAY_H;
-    c.pad0 = c.pad1 = 0.0f;
-    memcpy(mapped, &c, sizeof c);
-    rhi_buffer_unmap(g.cb);
+    {
+        uint32_t rot = rhi_swapchain_transform();
+        c.pad0 = (float)rot;
+        c.pad1 = 0.0f;
+        memcpy(mapped, &c, sizeof c);
+        rhi_buffer_unmap(g.cb);
 
-    vp.x = vp.y = 0.0f;
-    vp.width = (float)width;
-    vp.height = (float)height;
-    vp.min_depth = 0.0f;
-    vp.max_depth = 1.0f;
+        vp.x = vp.y = 0.0f;
+        vp.width = (rot == 90u || rot == 270u) ? (float)height : (float)width;
+        vp.height = (rot == 90u || rot == 270u) ? (float)width : (float)height;
+        vp.min_depth = 0.0f;
+        vp.max_depth = 1.0f;
+    }
     rhi_set_render_target(out, NULL);
     rhi_set_viewports(1, &vp);
     rhi_set_vertex_layout(NULL);

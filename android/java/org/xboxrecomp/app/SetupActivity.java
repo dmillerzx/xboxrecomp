@@ -2,6 +2,7 @@ package org.xboxrecomp.app;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -17,15 +18,22 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /*
  * The app's first screen: which copy of the game to build from. The APK
@@ -51,6 +59,16 @@ import java.util.List;
 public class SetupActivity extends Activity {
     static final String PREFS = "xboxrecomp";
     static final String KEY_GAME = "game_dir";
+    static final String KEY_UNLOCK_ALL = "unlock_all";
+    static final String KEY_RES_SCALE = "res_scale_v2";
+    static final String KEY_DYN_RES = "dyn_res_v2";
+    static final String KEY_WIDESCREEN_2D = "widescreen_2d";
+    static final String KEY_FRAME_INTERP = "frame_interp";
+    static final String KEY_FPS_CAP = "fps_cap";
+    static final String KEY_TS2_FOV = "ts2_fov";
+    static final String KEY_TS2_WFOV = "ts2_wfov";
+    static final String KEY_TSFP_FOV = "tsfp_fov";
+    static final String KEY_TSFP_WFOV = "tsfp_wfov";
     private static final int MAX_DEPTH = 4;
     private static final int PICK_FOLDER = 1, PICK_IMAGE = 2;
 
@@ -68,11 +86,368 @@ public class SetupActivity extends Activity {
             return;
         }
         File own = getExternalFilesDir(null);
+        if (own != null && showCollectionPicker(own)) {
+            return;
+        }
+        if (own != null && new File(own, "libgame.so").isFile() && hasGame(new File(own, "game").getPath())) {
+            launchRecomp(own, "ts2", new File(own, "game").getPath(), new File(own, "libgame.so").getPath());
+            return;
+        }
         if (own != null && hasGame(new File(own, "game").getPath())) {
             start(new File(own, "game").getPath());       // a copy pushed for development
             return;
         }
         build();
+    }
+
+    private boolean showCollectionPicker(File own) {
+        File ts2Lib = new File(own, "ts2/libgame.so");
+        String ts2Game = new File(own, "ts2/game").getPath();
+        boolean hasTs2 = ts2Lib.isFile() && hasGame(ts2Game);
+
+        File tsfpLib = new File(own, "tsfp/libgame.so");
+        String tsfpGame = new File(own, "tsfp/game").getPath();
+        boolean hasTsfp = tsfpLib.isFile() && hasGame(tsfpGame);
+
+        if (!hasTs2 && !hasTsfp)
+            return false;
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(Theme.background());
+        scroll.setFillViewport(true);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = dp(32);
+        box.setPadding(pad, dp(36), pad, pad);
+        scroll.addView(box);
+
+        box.addView(Theme.text(this, getApplicationInfo().loadLabel(getPackageManager()).toString(),
+                               28, Theme.TEXT, true));
+        TextView sub = Theme.text(this, "Select a title to play", 16, Theme.GREEN, false);
+        sub.setPadding(0, dp(8), 0, dp(22));
+        box.addView(sub);
+
+        View firstBtn = null;
+        if (hasTs2) {
+            View b = button("TimeSplitters 2", "1080p60 Turnip Vulkan • Story, Arcade & MapMaker",
+                            v -> launchRecomp(own, "ts2", ts2Game, ts2Lib.getPath()));
+            LinearLayout.LayoutParams lp = wide();
+            lp.setMargins(dp(6), dp(8), dp(6), dp(8));
+            box.addView(b, lp);
+            firstBtn = b;
+        }
+        if (hasTsfp) {
+            View b = button("TimeSplitters: Future Perfect", "1080p60 Turnip Vulkan • Story, Arcade & MapMaker",
+                            v -> launchRecomp(own, "tsfp", tsfpGame, tsfpLib.getPath()));
+            LinearLayout.LayoutParams lp = wide();
+            lp.setMargins(dp(6), dp(8), dp(6), dp(8));
+            box.addView(b, lp);
+            if (firstBtn == null)
+                firstBtn = b;
+        }
+
+        boolean unlockOn = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_UNLOCK_ALL, true);
+        View unlockBtn = button("100% Unlock Test Profile: " + (unlockOn ? "ON" : "OFF"),
+                                "All characters, maps & modes unlocked (isolated test saves)",
+                                null);
+        TextView unlockTitle = (TextView) ((LinearLayout) unlockBtn).getChildAt(0);
+        unlockBtn.setOnClickListener(v -> {
+            boolean cur = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_UNLOCK_ALL, true);
+            boolean next = !cur;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(KEY_UNLOCK_ALL, next).apply();
+            unlockTitle.setText("100% Unlock Test Profile: " + (next ? "ON" : "OFF"));
+        });
+        LinearLayout.LayoutParams ulp = wide();
+        ulp.setMargins(dp(6), dp(14), dp(6), dp(6));
+        box.addView(unlockBtn, ulp);
+
+        seedSettingsFromEnv(own);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        TextView hdr = Theme.text(this, "DISPLAY & CAMERA SETTINGS", 13, Theme.GREEN, true);
+        hdr.setPadding(dp(6), dp(18), dp(6), dp(6));
+        hdr.setGravity(Gravity.START);
+        box.addView(hdr, wide());
+
+        View dynBtn = button("Dynamic Resolution: " + (prefs.getBoolean(KEY_DYN_RES, false) ? "ON" : "OFF"),
+                             "Auto-scales 3D target resolution under heavy GPU load (RECOMP_DYN_RES)",
+                             null);
+        TextView dynTitle = (TextView) ((LinearLayout) dynBtn).getChildAt(0);
+
+        String curRes = prefs.getString(KEY_RES_SCALE, "Display");
+        View resBtn = button("Resolution Scale: " + curRes,
+                             "Cycles Display (1080p) / 1x (480p) / 2x (960p) / 3x (1440p)",
+                             null);
+        TextView resTitle = (TextView) ((LinearLayout) resBtn).getChildAt(0);
+        resBtn.setOnClickListener(v -> {
+            String cur = prefs.getString(KEY_RES_SCALE, "Display");
+            String next = "Display".equals(cur) ? "1x"
+                        : "1x".equals(cur) ? "2x"
+                        : "2x".equals(cur) ? "3x" : "Display";
+            prefs.edit().putString(KEY_RES_SCALE, next).apply();
+            resTitle.setText("Resolution Scale: " + next);
+        });
+        LinearLayout.LayoutParams rlp = wide();
+        rlp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(resBtn, rlp);
+
+        dynBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean(KEY_DYN_RES, false);
+            prefs.edit().putBoolean(KEY_DYN_RES, next).apply();
+            dynTitle.setText("Dynamic Resolution: " + (next ? "ON" : "OFF"));
+        });
+        LinearLayout.LayoutParams dlp = wide();
+        dlp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(dynBtn, dlp);
+
+        String curHud = prefs.getString(KEY_WIDESCREEN_2D, "side");
+        View hudBtn = button("Widescreen 2D HUD: " + hudLabel(curHud),
+                             "Anchors 2D HUD/menus in 16:9 (side / centre / stretch)",
+                             null);
+        TextView hudTitle = (TextView) ((LinearLayout) hudBtn).getChildAt(0);
+        hudBtn.setOnClickListener(v -> {
+            String cur = prefs.getString(KEY_WIDESCREEN_2D, "side");
+            String next = "side".equals(cur) ? "centre"
+                        : "centre".equals(cur) ? "auto" : "side";
+            prefs.edit().putString(KEY_WIDESCREEN_2D, next).apply();
+            hudTitle.setText("Widescreen 2D HUD: " + hudLabel(next));
+        });
+        LinearLayout.LayoutParams hlp = wide();
+        hlp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(hudBtn, hlp);
+
+        int curInterp = prefs.getInt(KEY_FRAME_INTERP, 1);
+        View interpBtn = button("Frame Interpolation: " + (curInterp == 2 ? "120Hz (2x)" : "OFF (1x)"),
+                                "Doubles presented frames for 120Hz+ displays (RECOMP_FRAME_INTERP)",
+                                null);
+        TextView interpTitle = (TextView) ((LinearLayout) interpBtn).getChildAt(0);
+        interpBtn.setOnClickListener(v -> {
+            int next = prefs.getInt(KEY_FRAME_INTERP, 1) == 1 ? 2 : 1;
+            prefs.edit().putInt(KEY_FRAME_INTERP, next).apply();
+            interpTitle.setText("Frame Interpolation: " + (next == 2 ? "120Hz (2x)" : "OFF (1x)"));
+        });
+        LinearLayout.LayoutParams ilp = wide();
+        ilp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(interpBtn, ilp);
+
+        String curCap = prefs.getString(KEY_FPS_CAP, "adaptive");
+        View capBtn = button("FPS Cap: " + capLabel(curCap),
+                             "Cycles Adaptive / 60 / 120 / Uncapped (RECOMP_FPS_CAP)",
+                             null);
+        TextView capTitle = (TextView) ((LinearLayout) capBtn).getChildAt(0);
+        capBtn.setOnClickListener(v -> {
+            String cur = prefs.getString(KEY_FPS_CAP, "adaptive");
+            String next = "adaptive".equals(cur) ? "60"
+                        : "60".equals(cur) ? "120"
+                        : "120".equals(cur) ? "0" : "adaptive";
+            prefs.edit().putString(KEY_FPS_CAP, next).apply();
+            capTitle.setText("FPS Cap: " + capLabel(next));
+        });
+        LinearLayout.LayoutParams clp = wide();
+        clp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(capBtn, clp);
+
+        if (hasTs2) {
+            box.addView(fovSlider("TS2 World FOV", KEY_TS2_FOV, 45, 120), sliderLp());
+            box.addView(fovSlider("TS2 Weapon FOV", KEY_TS2_WFOV, 30, 90), sliderLp());
+        }
+        if (hasTsfp) {
+            box.addView(fovSlider("TSFP World FOV", KEY_TSFP_FOV, 45, 120), sliderLp());
+            box.addView(fovSlider("TSFP Weapon FOV", KEY_TSFP_WFOV, 30, 90), sliderLp());
+        }
+
+        TextView ctlNote = Theme.text(
+            this,
+            "Controls: Press Back+Start (or L3+R3 / Back) in-game \u2192 Controls (saved per game & profile)",
+            12, Theme.TEXT_DIM, false);
+        ctlNote.setPadding(dp(6), dp(14), dp(6), dp(6));
+        ctlNote.setGravity(Gravity.START);
+        box.addView(ctlNote, wide());
+
+        setContentView(scroll);
+        if (firstBtn != null)
+            firstBtn.requestFocus();
+        return true;
+    }
+
+    private LinearLayout.LayoutParams sliderLp() {
+        LinearLayout.LayoutParams lp = wide();
+        lp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        return lp;
+    }
+
+    private static String hudLabel(String mode) {
+        if ("centre".equals(mode)) return "Centre (4:3)";
+        if ("auto".equals(mode)) return "Stretch";
+        return "Side (16:9)";
+    }
+
+    private static String capLabel(String cap) {
+        if ("60".equals(cap)) return "60 FPS";
+        if ("120".equals(cap)) return "120 FPS";
+        if ("0".equals(cap)) return "Uncapped";
+        return "Adaptive";
+    }
+
+    private View fovSlider(String label, String prefKey, int minVal, int maxVal) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int saved = prefs.getInt(prefKey, 0);
+        if (saved != 0 && (saved < minVal || saved > maxVal))
+            saved = 0;
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(18), dp(10), dp(18), dp(10));
+        panel.setBackground(Theme.panel(this));
+
+        TextView title = Theme.text(this, formatFov(label, saved), 15, Theme.TEXT, true);
+        title.setGravity(Gravity.START);
+        panel.addView(title);
+
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(maxVal - minVal + 1);
+        bar.setProgress(saved == 0 ? 0 : (saved - minVal + 1));
+        bar.setFocusable(true);
+        bar.setPadding(0, dp(6), 0, dp(2));
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                int val = progress == 0 ? 0 : (minVal + progress - 1);
+                title.setText(formatFov(label, val));
+                if (fromUser)
+                    prefs.edit().putInt(prefKey, val).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        panel.addView(bar, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return panel;
+    }
+
+    private static String formatFov(String label, int val) {
+        return label + ": " + (val == 0 ? "Default" : (val + "\u00B0"));
+    }
+
+    private static Map<String, String> readEnvFile(File envFile) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (!envFile.isFile())
+            return map;
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(envFile), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String t = line.trim();
+                if (t.isEmpty() || t.startsWith("#"))
+                    continue;
+                int eq = t.indexOf('=');
+                if (eq > 0) {
+                    String k = t.substring(0, eq).trim();
+                    String v = t.substring(eq + 1).trim();
+                    map.put(k, v);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
+    }
+
+    private void seedSettingsFromEnv(File own) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (prefs.contains(KEY_RES_SCALE) && prefs.contains(KEY_WIDESCREEN_2D))
+            return;
+        Map<String, String> env = readEnvFile(new File(own, "recomp_env.txt"));
+        SharedPreferences.Editor ed = prefs.edit();
+        if (!prefs.contains(KEY_RES_SCALE)) {
+            String rs = env.get("RECOMP_RES_SCALE");
+            boolean dyn = "1".equals(env.get("RECOMP_DYN_RES"));
+            String preset = "Display";
+            if ("1".equals(rs)) preset = "1x";
+            else if ("2".equals(rs)) preset = "2x";
+            else if ("3".equals(rs)) preset = "3x";
+            ed.putString(KEY_RES_SCALE, preset);
+            if (!prefs.contains(KEY_DYN_RES))
+                ed.putBoolean(KEY_DYN_RES, dyn);
+        }
+        if (!prefs.contains(KEY_WIDESCREEN_2D)) {
+            String hud = env.get("RECOMP_WIDESCREEN_2D");
+            if ("side".equals(hud) || "centre".equals(hud) || "auto".equals(hud))
+                ed.putString(KEY_WIDESCREEN_2D, hud);
+        }
+        if (!prefs.contains(KEY_FRAME_INTERP)) {
+            String fi = env.get("RECOMP_FRAME_INTERP");
+            if ("2".equals(fi)) ed.putInt(KEY_FRAME_INTERP, 2);
+        }
+        if (!prefs.contains(KEY_FPS_CAP)) {
+            String fc = env.get("RECOMP_FPS_CAP");
+            if ("adaptive".equals(fc) || "60".equals(fc) || "120".equals(fc) || "0".equals(fc))
+                ed.putString(KEY_FPS_CAP, fc);
+        }
+        ed.apply();
+    }
+
+    private void writeEnvSettings(File own, String titleId) {
+        File envFile = new File(own, "recomp_env.txt");
+        Map<String, String> env = readEnvFile(envFile);
+
+        // Safeguard: never leave audio muted in recomp_env.txt.
+        String gain = env.get("RECOMP_AUDIO_GAIN");
+        if ("0".equals(gain) || "0.0".equals(gain))
+            env.remove("RECOMP_AUDIO_GAIN");
+
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String resPreset = prefs.getString(KEY_RES_SCALE, "Display");
+        boolean dynRes = prefs.getBoolean(KEY_DYN_RES, false);
+        String resScale = "1x".equals(resPreset) ? "1"
+                        : "2x".equals(resPreset) ? "2"
+                        : "3x".equals(resPreset) ? "3" : "display";
+        String hudMode = prefs.getString(KEY_WIDESCREEN_2D, "side");
+        int frameInterp = prefs.getInt(KEY_FRAME_INTERP, 1);
+        String fpsCap = prefs.getString(KEY_FPS_CAP, "adaptive");
+
+        boolean isTsfp = "tsfp".equals(titleId);
+        int fov = prefs.getInt(isTsfp ? KEY_TSFP_FOV : KEY_TS2_FOV, 0);
+        int wfov = prefs.getInt(isTsfp ? KEY_TSFP_WFOV : KEY_TS2_WFOV, 0);
+
+        env.put("RECOMP_RES_SCALE", resScale);
+        env.put("RECOMP_DYN_RES", dynRes ? "1" : "0");
+        env.put("RECOMP_WIDESCREEN_2D", hudMode);
+        env.put("RECOMP_FRAME_INTERP", String.valueOf(frameInterp));
+        env.put("RECOMP_FPS_CAP", fpsCap);
+        env.put("RECOMP_FOV", String.valueOf(fov));
+        env.put("RECOMP_WEAPON_FOV", String.valueOf(wfov));
+        // Controls are now managed live per-game/per-profile in GameMenu -> Controls.
+        env.remove("RECOMP_CONTROL_PRESET");
+        env.remove("RECOMP_INVERT_Y");
+        env.remove("RECOMP_FLIP_BUMPERS");
+        env.remove("RECOMP_STICK_LAYOUT");
+        env.remove("RECOMP_STICK_RESPONSE");
+
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        try (FileOutputStream fos = new FileOutputStream(envFile, false)) {
+            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void launchRecomp(File own, String titleId, String gameDir, String titleLib) {
+        writeEnvSettings(own, titleId);
+        boolean unlockOn = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_UNLOCK_ALL, true);
+        Intent i = new Intent(this, RecompActivity.class);
+        i.putExtra(KEY_GAME, gameDir);
+        i.putExtra(RecompActivity.KEY_TITLE_LIB, titleLib);
+        i.putExtra(RecompActivity.KEY_UNLOCK_ALL, unlockOn);
+        if (unlockOn) {
+            File saveDir = new File(own, "user/test_saves_100pct/" + titleId);
+            saveDir.mkdirs();
+            i.putExtra(RecompActivity.KEY_SAVE_DIR, saveDir.getPath());
+        }
+        startActivity(i);
+        finish();
     }
 
     @Override

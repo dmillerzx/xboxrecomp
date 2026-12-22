@@ -1082,8 +1082,11 @@ static void tex_copy_release(D3D8Texture *tex)
             if (d3d8_GetStageTexture(stage) == (IDirect3DBaseTexture8 *)tex)
                 rhi_set_textures(stage, 1, &base);
     }
+    rhi_view_destroy(tex->copy_rtv);
     rhi_view_destroy(tex->copy_srv);
     rhi_image_destroy(tex->copy_image);
+    tex->copy_rtv = NULL;
+    tex->copy_rtv_image = NULL;
     tex->copy_srv = NULL;
     tex->copy_image = NULL;
     tex->copy_scale = 0;

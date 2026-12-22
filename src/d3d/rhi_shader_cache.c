@@ -206,6 +206,226 @@ static void note(const char *what, Count n)
     }
 }
 
+/* =========================================================================
+ * Asynchronous background writer thread
+ *
+ * On ARM64 hosts, guest draw threads can hold the guest lock while compiling
+ * shaders; synchronous fopen/fwrite/fclose/rename stalls vblank & DPCs.
+ * Queue writes to a dedicated background thread and drain on exit.
+ * ========================================================================= */
+
+typedef struct CacheWriteJob {
+    char *path;
+    char *tmp;
+    void *buf;
+    size_t len;
+    int is_shader;
+    struct CacheWriteJob *next;
+} CacheWriteJob;
+
+static CacheWriteJob *g_q_head = NULL;
+static CacheWriteJob *g_q_tail = NULL;
+static size_t g_q_bytes = 0;
+static int g_q_init = 0;
+static int g_q_started = 0;
+static int g_q_stop = 0;
+
+#define CACHE_QUEUE_MAX_BYTES (64u * 1024u * 1024u)
+
+#if defined(_WIN32)
+static CRITICAL_SECTION g_q_lock;
+static CONDITION_VARIABLE g_q_cv;
+static HANDLE g_q_thread = NULL;
+#else
+static pthread_mutex_t g_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_q_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_q_thread;
+#endif
+
+static void write_job_sync(const CacheWriteJob *job)
+{
+    FILE *f = fopen(job->tmp, "wb");
+    int ok;
+
+    if (!f)
+        return;
+    ok = fwrite(job->buf, 1, job->len, f) == job->len;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || !replace_file(job->tmp, job->path))
+        remove_file(job->tmp);
+    else if (job->is_shader)
+        note("written to disk", count_up(&g_writes));
+}
+
+static void free_job(CacheWriteJob *job)
+{
+    if (!job)
+        return;
+    free(job->path);
+    free(job->tmp);
+    free(job->buf);
+    free(job);
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI cache_writer_proc(LPVOID arg)
+#else
+extern void w32_thread_unpin(void);
+
+static void *cache_writer_proc(void *arg)
+#endif
+{
+    (void)arg;
+#if !defined(_WIN32)
+    w32_thread_unpin();
+#endif
+    for (;;) {
+        CacheWriteJob *job;
+#if defined(_WIN32)
+        EnterCriticalSection(&g_q_lock);
+        while (!g_q_head && !g_q_stop)
+            SleepConditionVariableCS(&g_q_cv, &g_q_lock, INFINITE);
+        job = g_q_head;
+        if (job) {
+            g_q_head = job->next;
+            if (!g_q_head)
+                g_q_tail = NULL;
+            g_q_bytes -= job->len;
+        }
+        LeaveCriticalSection(&g_q_lock);
+#else
+        pthread_mutex_lock(&g_q_lock);
+        while (!g_q_head && !g_q_stop)
+            pthread_cond_wait(&g_q_cv, &g_q_lock);
+        job = g_q_head;
+        if (job) {
+            g_q_head = job->next;
+            if (!g_q_head)
+                g_q_tail = NULL;
+            g_q_bytes -= job->len;
+        }
+        pthread_mutex_unlock(&g_q_lock);
+#endif
+        if (!job)
+            break;
+        write_job_sync(job);
+        free_job(job);
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void cache_writer_shutdown(void)
+{
+#if defined(_WIN32)
+    if (!g_q_started)
+        return;
+    EnterCriticalSection(&g_q_lock);
+    g_q_stop = 1;
+    WakeAllConditionVariable(&g_q_cv);
+    LeaveCriticalSection(&g_q_lock);
+    if (g_q_thread) {
+        WaitForSingleObject(g_q_thread, 5000);
+        CloseHandle(g_q_thread);
+        g_q_thread = NULL;
+    }
+    DeleteCriticalSection(&g_q_lock);
+    g_q_started = 0;
+#else
+    if (!g_q_started)
+        return;
+    pthread_mutex_lock(&g_q_lock);
+    g_q_stop = 1;
+    pthread_cond_broadcast(&g_q_cv);
+    pthread_mutex_unlock(&g_q_lock);
+    pthread_join(g_q_thread, NULL);
+    g_q_started = 0;
+#endif
+}
+
+static int cache_writer_enqueue(const char *path, const char *tmp,
+                                void *buf_owned, size_t len, int is_shader)
+{
+    CacheWriteJob *job;
+    size_t plen = strlen(path) + 1;
+    size_t tlen = strlen(tmp) + 1;
+
+    job = (CacheWriteJob *)calloc(1, sizeof *job);
+    if (!job)
+        return 0;
+    job->path = (char *)malloc(plen);
+    job->tmp = (char *)malloc(tlen);
+    if (!job->path || !job->tmp) {
+        free(job->path);
+        free(job->tmp);
+        free(job);
+        return 0;
+    }
+    memcpy(job->path, path, plen);
+    memcpy(job->tmp, tmp, tlen);
+    job->buf = buf_owned;
+    job->len = len;
+    job->is_shader = is_shader;
+
+#if defined(_WIN32)
+    if (!g_q_init) {
+        InitializeCriticalSection(&g_q_lock);
+        InitializeConditionVariable(&g_q_cv);
+        g_q_init = 1;
+    }
+    EnterCriticalSection(&g_q_lock);
+    if (!g_q_started && !g_q_stop) {
+        g_q_thread = CreateThread(NULL, 0, cache_writer_proc, NULL, 0, NULL);
+        if (g_q_thread) {
+            g_q_started = 1;
+            atexit(cache_writer_shutdown);
+        }
+    }
+    if (!g_q_started || g_q_stop || g_q_bytes + len > CACHE_QUEUE_MAX_BYTES) {
+        LeaveCriticalSection(&g_q_lock);
+        free(job->path);
+        free(job->tmp);
+        free(job);
+        return 0;
+    }
+    if (g_q_tail)
+        g_q_tail->next = job;
+    else
+        g_q_head = job;
+    g_q_tail = job;
+    g_q_bytes += len;
+    WakeConditionVariable(&g_q_cv);
+    LeaveCriticalSection(&g_q_lock);
+#else
+    pthread_mutex_lock(&g_q_lock);
+    if (!g_q_started && !g_q_stop) {
+        if (pthread_create(&g_q_thread, NULL, cache_writer_proc, NULL) == 0) {
+            g_q_started = 1;
+            atexit(cache_writer_shutdown);
+        }
+    }
+    if (!g_q_started || g_q_stop || g_q_bytes + len > CACHE_QUEUE_MAX_BYTES) {
+        pthread_mutex_unlock(&g_q_lock);
+        free(job->path);
+        free(job->tmp);
+        free(job);
+        return 0;
+    }
+    if (g_q_tail)
+        g_q_tail->next = job;
+    else
+        g_q_head = job;
+    g_q_tail = job;
+    g_q_bytes += len;
+    pthread_cond_signal(&g_q_cv);
+    pthread_mutex_unlock(&g_q_lock);
+#endif
+    return 1;
+}
+
 int rhi_shader_cache_get(const RhiShaderSource *src, const char *backend,
                          void **blob, size_t *bytes)
 {
@@ -258,9 +478,9 @@ void rhi_shader_cache_put(const RhiShaderSource *src, const char *backend,
 {
     KeyText k;
     char path[1024], tmp[1100];
-    FILE *f;
     uint32_t hdr[4];
-    int ok;
+    size_t total;
+    unsigned char *packed;
 
     if (!cache_enabled() || !src || !src->hlsl || !blob || !bytes)
         return;
@@ -273,40 +493,44 @@ void rhi_shader_cache_put(const RhiShaderSource *src, const char *backend,
         return;
     }
     snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, writer_id());
-    f = fopen(tmp, "wb");
-    if (!f) {
-        free(k.p);
-        return;
-    }
     hdr[0] = CACHE_MAGIC;
     hdr[1] = CACHE_VERSION;
     hdr[2] = (uint32_t)k.n;
     hdr[3] = (uint32_t)bytes;
-    ok = fwrite(hdr, sizeof hdr, 1, f) == 1 && fwrite(k.p, 1, k.n, f) == k.n &&
-         fwrite(blob, 1, bytes, f) == bytes;
-    ok = (fclose(f) == 0) && ok;
-    if (!ok || !replace_file(tmp, path))
-        remove_file(tmp);
-    else
-        note("written to disk", count_up(&g_writes));
+    total = sizeof hdr + k.n + bytes;
+    packed = (unsigned char *)malloc(total);
+    if (!packed) {
+        free(k.p);
+        return;
+    }
+    memcpy(packed, hdr, sizeof hdr);
+    memcpy(packed + sizeof hdr, k.p, k.n);
+    memcpy(packed + sizeof hdr + k.n, blob, bytes);
     free(k.p);
+
+    if (!cache_writer_enqueue(path, tmp, packed, total, 1)) {
+        CacheWriteJob job = { path, tmp, packed, total, 1, NULL };
+        write_job_sync(&job);
+        free(packed);
+    }
 }
 
 int rhi_cache_file_write(const char *path, const void *data, size_t n)
 {
     char tmp[1100];
-    FILE *f;
-    int ok;
+    void *copy;
 
+    if (!path || !data || !n)
+        return 0;
     snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, writer_id());
-    f = fopen(tmp, "wb");
-    if (!f)
+    copy = malloc(n);
+    if (!copy)
         return 0;
-    ok = fwrite(data, 1, n, f) == n;
-    ok = (fclose(f) == 0) && ok;
-    if (!ok || !replace_file(tmp, path)) {
-        remove_file(tmp);
-        return 0;
+    memcpy(copy, data, n);
+    if (!cache_writer_enqueue(path, tmp, copy, n, 0)) {
+        CacheWriteJob job = { (char *)path, tmp, copy, n, 0, NULL };
+        write_job_sync(&job);
+        free(copy);
     }
     return 1;
 }

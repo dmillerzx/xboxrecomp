@@ -26,9 +26,23 @@ static RhiRasterState *g_raster_state = NULL;
 static RhiSampler     *g_sampler_states[4] = { NULL, NULL, NULL, NULL };
 
 /* Last known render state identity for dirty detection */
-static DWORD g_last_blend_hash = 0;
-static DWORD g_last_raster_hash = 0;
-static RhiDepthDesc g_last_ds_desc;
+static RhiBlendDesc  g_last_blend_desc;
+static RhiRasterDesc g_last_raster_desc;
+static RhiDepthDesc  g_last_ds_desc;
+static BOOL g_rs_dirty = TRUE;
+static BOOL g_last_scissor_state_on = FALSE;
+static BOOL g_sampler_dirty[4] = { TRUE, TRUE, TRUE, TRUE };
+
+void d3d8_states_mark_rs_dirty(void)
+{
+    g_rs_dirty = TRUE;
+}
+
+void d3d8_states_mark_sampler_dirty(DWORD stage)
+{
+    if (stage < 4)
+        g_sampler_dirty[stage] = TRUE;
+}
 
 /* ================================================================
  * D3D8 -> host enum translation (rhi.h keeps the D3D11 numbering)
@@ -106,37 +120,13 @@ static uint32_t d3d8_to_rhi_blendop(DWORD op)
     }
 }
 
-/* Simple hash of relevant render state values for dirty detection */
-static DWORD hash_blend_states(const DWORD *rs)
-{
-    return rs[D3DRS_ALPHABLENDENABLE] ^
-           (rs[D3DRS_SRCBLEND] << 4) ^
-           (rs[D3DRS_DESTBLEND] << 8) ^
-           (rs[D3DRS_BLENDOP] << 12) ^
-           (rs[D3DRS_COLORWRITEENABLE] << 16);
-}
-
-static DWORD hash_raster_states(const DWORD *rs, BOOL scissor)
-{
-    return rs[D3DRS_CULLMODE] ^
-           (rs[D3DRS_FILLMODE] << 4) ^
-           (scissor ? 0x100u : 0u);
-}
-
 /* ================================================================
  * State object creation
  * ================================================================ */
 
 static void update_blend_state(const DWORD *rs)
 {
-    DWORD hash = hash_blend_states(rs);
     RhiBlendDesc bd;
-
-    if (hash == g_last_blend_hash && g_blend_state) return;
-    g_last_blend_hash = hash;
-
-    rhi_blend_state_destroy(g_blend_state);
-    g_blend_state = NULL;
 
     memset(&bd, 0, sizeof(bd));
     bd.enable = rs[D3DRS_ALPHABLENDENABLE] ? 1 : 0;
@@ -148,9 +138,16 @@ static void update_blend_state(const DWORD *rs)
     bd.op_alpha = bd.op;
     bd.write_mask = rs[D3DRS_COLORWRITEENABLE] & 0x0F;
 
+    if (g_blend_state && memcmp(&bd, &g_last_blend_desc, sizeof(bd)) == 0) return;
+
+    rhi_blend_state_destroy(g_blend_state);
+    g_blend_state = NULL;
+
     g_blend_state = rhi_blend_state_create(&bd);
     if (!g_blend_state)
         fprintf(stderr, "D3D8: CreateBlendState failed\n");
+    else
+        memcpy(&g_last_blend_desc, &bd, sizeof(bd));
 }
 
 static void update_depth_stencil_state(const DWORD *rs)
@@ -210,14 +207,7 @@ static int depth_clamp(void)
 
 static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
 {
-    DWORD hash = hash_raster_states(rs, scissor);
     RhiRasterDesc rd;
-
-    if (hash == g_last_raster_hash && g_raster_state) return;
-    g_last_raster_hash = hash;
-
-    rhi_raster_state_destroy(g_raster_state);
-    g_raster_state = NULL;
 
     memset(&rd, 0, sizeof(rd));
 
@@ -244,9 +234,16 @@ static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
     rd.multisample = 0;
     rd.antialiased_lines = 0;
 
+    if (g_raster_state && memcmp(&rd, &g_last_raster_desc, sizeof(rd)) == 0) return;
+
+    rhi_raster_state_destroy(g_raster_state);
+    g_raster_state = NULL;
+
     g_raster_state = rhi_raster_state_create(&rd);
     if (!g_raster_state)
         fprintf(stderr, "D3D8: CreateRasterizerState failed\n");
+    else
+        memcpy(&g_last_raster_desc, &rd, sizeof(rd));
 }
 
 /* ================================================================
@@ -393,7 +390,7 @@ void d3d8_states_apply_sampler(DWORD stage)
     {
         UINT forced = d3d8_display_policy()->anisotropy;
 
-        if (forced > 1 &&
+        if (forced >= 1 &&
             (sd.filter == RHI_FILTER_LINEAR ||
              sd.filter == RHI_FILTER_MIN_MAG_LINEAR_MIP_POINT ||
              sd.filter == RHI_FILTER_MIN_LINEAR_MAG_MIP_POINT ||
@@ -408,14 +405,17 @@ void d3d8_states_apply_sampler(DWORD stage)
 
     /* Unchanged since it was bound: nothing to do. */
     if (g_sampler_states[stage] &&
-        memcmp(&sd, &g_sampler_bound_desc[stage], sizeof(sd)) == 0)
+        memcmp(&sd, &g_sampler_bound_desc[stage], sizeof(sd)) == 0) {
+        g_sampler_dirty[stage] = FALSE;
         return;
+    }
 
     state = sampler_cache_get(&sd);
     if (!state) return;
 
     g_sampler_states[stage] = state;
     memcpy(&g_sampler_bound_desc[stage], &sd, sizeof(sd));
+    g_sampler_dirty[stage] = FALSE;
     rhi_set_samplers(stage, 1, &g_sampler_states[stage]);
 }
 
@@ -425,6 +425,11 @@ void d3d8_states_apply_sampler(DWORD stage)
 
 HRESULT d3d8_states_init(void)
 {
+    int i;
+    g_rs_dirty = TRUE;
+    g_last_scissor_state_on = FALSE;
+    for (i = 0; i < 4; i++)
+        g_sampler_dirty[i] = TRUE;
     /* States are created on first apply */
     return S_OK;
 }
@@ -435,11 +440,16 @@ void d3d8_states_shutdown(void)
     rhi_blend_state_destroy(g_blend_state);   g_blend_state = NULL;
     rhi_depth_state_destroy(g_ds_state);      g_ds_state = NULL;
     rhi_raster_state_destroy(g_raster_state); g_raster_state = NULL;
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < 4; i++) {
         g_sampler_states[i] = NULL;
+        g_sampler_dirty[i] = TRUE;
+    }
     sampler_cache_shutdown();
-    g_last_blend_hash = 0;
-    g_last_raster_hash = 0;
+    memset(&g_last_blend_desc, 0, sizeof(g_last_blend_desc));
+    memset(&g_last_raster_desc, 0, sizeof(g_last_raster_desc));
+    memset(&g_last_ds_desc, 0, sizeof(g_last_ds_desc));
+    g_rs_dirty = TRUE;
+    g_last_scissor_state_on = FALSE;
 }
 
 void d3d8_states_apply(void)
@@ -455,9 +465,16 @@ void d3d8_states_apply(void)
 
     scissor_on = d3d8_GetScissor(&scissor);
     d3d8_NoteDepthWrite(rs);
-    update_blend_state(rs);
-    update_depth_stencil_state(rs);
-    update_rasterizer_state(rs, scissor_on);
+    if (g_rs_dirty || !g_blend_state || !g_ds_state) {
+        update_blend_state(rs);
+        update_depth_stencil_state(rs);
+        update_rasterizer_state(rs, scissor_on);
+        g_rs_dirty = FALSE;
+        g_last_scissor_state_on = scissor_on;
+    } else if (scissor_on != g_last_scissor_state_on || !g_raster_state) {
+        update_rasterizer_state(rs, scissor_on);
+        g_last_scissor_state_on = scissor_on;
+    }
 
     if (g_blend_state)
         rhi_set_blend_state(g_blend_state, blend_factor, 0xFFFFFFFF);
@@ -473,10 +490,12 @@ void d3d8_states_apply(void)
     }
     last_scissor_on = scissor_on;
 
-    /* Apply samplers for all 4 texture stages */
+    /* Apply samplers only for dirty/unbound texture stages */
     {
         DWORD s;
-        for (s = 0; s < 4; s++)
-            d3d8_states_apply_sampler(s);
+        for (s = 0; s < 4; s++) {
+            if (g_sampler_dirty[s] || !g_sampler_states[s])
+                d3d8_states_apply_sampler(s);
+        }
     }
 }

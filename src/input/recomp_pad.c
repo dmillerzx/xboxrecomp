@@ -25,9 +25,11 @@
 #  endif
 #  include <windows.h>
 #  include <xinput.h>
+#  include <mmsystem.h>
 #endif
 
-#define SCAN_MS       250u     /* how often the SDL3 pad list is re-read */
+#define SCAN_MS       250u     /* pad scan cadence when no pad is seated */
+#define SCAN_SEATED_MS 1000u   /* slower cadence once at least one pad is seated */
 #define RUMBLE_MS   30000u     /* SDL rumble has a duration; XInput's does not */
 
 static int g_api = -1;         /* resolved on first use */
@@ -105,14 +107,25 @@ static int sdl_start(void)
 static void sdl_scan(uint64_t now)
 {
     SDL_JoystickID *ids;
-    int n = 0, i, s;
+    int n = 0, i, s, seated_count = 0;
 
-    for (s = 0; s < RECOMP_PAD_SLOTS; s++)
-        if (g_sdl[s].pad && !SDL_GamepadConnected(g_sdl[s].pad)) {
-            fprintf(stderr, "[INPUT] pad %d disconnected\n", s + 1);
-            SDL_CloseGamepad(g_sdl[s].pad);
-            memset(&g_sdl[s], 0, sizeof g_sdl[s]);
+    for (s = 0; s < RECOMP_PAD_SLOTS; s++) {
+        if (g_sdl[s].pad) {
+            if (!SDL_GamepadConnected(g_sdl[s].pad)) {
+                fprintf(stderr, "[INPUT] pad %d disconnected\n", s + 1);
+                SDL_CloseGamepad(g_sdl[s].pad);
+                memset(&g_sdl[s], 0, sizeof g_sdl[s]);
+            } else {
+                seated_count++;
+            }
         }
+    }
+    /* Avoid taking SDL's joystick lock when all slots are full or no
+     * gamepads are present at all. */
+    if (seated_count >= RECOMP_PAD_SLOTS || (seated_count == 0 && !SDL_HasGamepad())) {
+        g_scan_at = now + (seated_count ? SCAN_SEATED_MS : SCAN_MS);
+        return;
+    }
     ids = SDL_GetGamepads(&n);
     for (i = 0; ids && i < n; i++) {
         int seated = 0, free_slot = -1;
@@ -128,12 +141,13 @@ static void sdl_scan(uint64_t now)
         if (g_sdl[free_slot].pad) {
             const char *name = SDL_GetGamepadName(g_sdl[free_slot].pad);
             g_sdl[free_slot].id = ids[i];
+            seated_count++;
             fprintf(stderr, "[INPUT] pad %d: %s\n", free_slot + 1, name ? name : "(unnamed)");
         }
     }
     SDL_free(ids);
     fflush(stderr);
-    g_scan_at = now + SCAN_MS;
+    g_scan_at = now + (seated_count ? SCAN_SEATED_MS : SCAN_MS);
 }
 
 static int16_t flip_y(Sint16 v)
@@ -187,9 +201,14 @@ static int sdl_read(int slot, RecompPadState *out)
     if (SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_WEST))           b |= RECOMP_PAD_X;
     if (SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_NORTH))          b |= RECOMP_PAD_Y;
     out->buttons = b;
-    /* Triggers are 0..32767 in SDL, 0..255 in XInput. */
-    out->left_trigger  = (uint8_t)(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >> 7);
-    out->right_trigger = (uint8_t)(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >> 7);
+    /* Triggers are 0..32767 in SDL, 0..255 in XInput. Clamp negative values
+     * to 0 so resting noise never wraps to 255. */
+    {
+        Sint16 lt = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        Sint16 rt = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        out->left_trigger  = lt > 0 ? (uint8_t)(lt >> 7) : 0;
+        out->right_trigger = rt > 0 ? (uint8_t)(rt >> 7) : 0;
+    }
     /* SDL's Y axes point down and XInput's up. Negated, with -32768 (full
      * down in SDL) clamped to 32767 so it does not overflow, and 0 staying 0
      * at rest. */
@@ -259,6 +278,87 @@ const char *recomp_pad_api_name(void)
     return recomp_pad_api() == RECOMP_PAD_API_XINPUT ? "XInput" : "SDL3";
 }
 
+#if defined(_WIN32)
+static int16_t winmm_axis_x(DWORD v)
+{
+    int32_t d = (int32_t)v - 32768;
+    if (d < -32768) d = -32768;
+    if (d > 32767) d = 32767;
+    return (int16_t)d;
+}
+
+static int16_t winmm_axis_y(DWORD v)
+{
+    int32_t d = 32767 - (int32_t)v;
+    if (d < -32768) d = -32768;
+    if (d > 32767) d = 32767;
+    return (int16_t)d;
+}
+
+static int winmm_read(int slot, RecompPadState *out)
+{
+    static int logged[RECOMP_PAD_SLOTS];
+    JOYINFOEX ji;
+    JOYCAPSA caps;
+    uint16_t b = 0;
+
+    memset(&ji, 0, sizeof ji);
+    ji.dwSize = sizeof ji;
+    ji.dwFlags = JOY_RETURNALL;
+    if (joyGetPosEx((UINT)slot, &ji) != JOYERR_NOERROR)
+        return 0;
+
+    if (!logged[slot]) {
+        logged[slot] = 1;
+        if (joyGetDevCapsA((UINT)slot, &caps, sizeof caps) == JOYERR_NOERROR) {
+            fprintf(stderr, "[INPUT] pad %d (winmm fallback): VID %04X PID %04X (%u axes, %u buttons)\n",
+                    slot + 1, caps.wMid, caps.wPid, caps.wNumAxes, caps.wNumButtons);
+        } else {
+            fprintf(stderr, "[INPUT] pad %d (winmm fallback) connected\n", slot + 1);
+        }
+        fflush(stderr);
+    }
+
+    if (ji.dwButtons & (1u << 0)) b |= RECOMP_PAD_A;
+    if (ji.dwButtons & (1u << 1)) b |= RECOMP_PAD_B;
+    if (ji.dwButtons & (1u << 2)) b |= RECOMP_PAD_X;
+    if (ji.dwButtons & (1u << 3)) b |= RECOMP_PAD_Y;
+    if (ji.dwButtons & (1u << 4)) b |= RECOMP_PAD_LEFT_SHOULDER;
+    if (ji.dwButtons & (1u << 5)) b |= RECOMP_PAD_RIGHT_SHOULDER;
+    if (ji.dwButtons & ((1u << 6) | (1u << 10))) b |= RECOMP_PAD_BACK;
+    if (ji.dwButtons & ((1u << 7) | (1u << 11))) b |= RECOMP_PAD_START;
+    if (ji.dwButtons & (1u << 8)) b |= RECOMP_PAD_LEFT_THUMB;
+    if (ji.dwButtons & (1u << 9)) b |= RECOMP_PAD_RIGHT_THUMB;
+
+    if (ji.dwPOV != 0xFFFFu && ji.dwPOV < 36000u) {
+        DWORD p = ji.dwPOV;
+        if (p >= 31500u || p <= 4500u)  b |= RECOMP_PAD_DPAD_UP;
+        if (p >= 4500u  && p <= 13500u) b |= RECOMP_PAD_DPAD_RIGHT;
+        if (p >= 13500u && p <= 22500u) b |= RECOMP_PAD_DPAD_DOWN;
+        if (p >= 22500u && p <= 31500u) b |= RECOMP_PAD_DPAD_LEFT;
+    }
+
+    out->buttons = b;
+    out->lx = winmm_axis_x(ji.dwXpos);
+    out->ly = winmm_axis_y(ji.dwYpos);
+    out->rx = winmm_axis_x(ji.dwZpos);
+    out->ry = winmm_axis_y(ji.dwRpos);
+    if (joyGetDevCapsA((UINT)slot, &caps, sizeof caps) == JOYERR_NOERROR) {
+        if (caps.wNumAxes >= 6) {
+            out->left_trigger  = (uint8_t)(ji.dwUpos >> 8);
+            out->right_trigger = (uint8_t)(ji.dwVpos >> 8);
+        } else if (caps.wNumAxes == 5) {
+            /* Legacy XInput HID winmm mapping packs LT/RT into dwZpos (LT > 32768, RT < 32768). */
+            if (ji.dwZpos > 32768u)
+                out->left_trigger = (uint8_t)(((ji.dwZpos - 32768u) * 255u) / 32767u);
+            else if (ji.dwZpos < 32768u)
+                out->right_trigger = (uint8_t)(((32768u - ji.dwZpos) * 255u) / 32768u);
+        }
+    }
+    return 1;
+}
+#endif
+
 int recomp_pad_read(int slot, RecompPadState *out)
 {
     if (!out)
@@ -268,11 +368,12 @@ int recomp_pad_read(int slot, RecompPadState *out)
         return 0;
 #if defined(_WIN32)
     if (recomp_pad_api() == RECOMP_PAD_API_XINPUT)
-        return xinput_read(slot, out);
+        return xinput_read(slot, out) || winmm_read(slot, out);
+    return sdl_read(slot, out) || winmm_read(slot, out);
 #else
     (void)recomp_pad_api();
-#endif
     return sdl_read(slot, out);
+#endif
 }
 
 void recomp_pad_name(int slot, char *out, size_t n)
@@ -285,22 +386,36 @@ void recomp_pad_name(int slot, char *out, size_t n)
 #if defined(_WIN32)
     if (recomp_pad_api() == RECOMP_PAD_API_XINPUT) {
         RecompPadState st;
-        if (xinput_read(slot, &st))
+        if (xinput_read(slot, &st)) {
             snprintf(out, n, "Xbox controller");
-        return;
+            return;
+        }
     }
 #endif
     {
         RecompPadState st;
         const char *name = NULL;
-        if (!sdl_read(slot, &st))
+        if (sdl_read(slot, &st)) {
+            SDL_LockSpinlock(&g_lock);
+            if (g_sdl[slot].pad)
+                name = SDL_GetGamepadName(g_sdl[slot].pad);
+            snprintf(out, n, "%s", name ? name : "Gamepad");
+            SDL_UnlockSpinlock(&g_lock);
             return;
-        SDL_LockSpinlock(&g_lock);
-        if (g_sdl[slot].pad)
-            name = SDL_GetGamepadName(g_sdl[slot].pad);
-        snprintf(out, n, "%s", name ? name : "Gamepad");
-        SDL_UnlockSpinlock(&g_lock);
+        }
     }
+#if defined(_WIN32)
+    {
+        RecompPadState st;
+        if (winmm_read(slot, &st)) {
+            JOYCAPSA caps;
+            if (joyGetDevCapsA((UINT)slot, &caps, sizeof caps) == JOYERR_NOERROR)
+                snprintf(out, n, "%s (winmm %04X:%04X)", caps.szPname, caps.wMid, caps.wPid);
+            else
+                snprintf(out, n, "Gamepad (winmm)");
+        }
+    }
+#endif
 }
 
 void recomp_pad_rumble(int slot, uint16_t low, uint16_t high)

@@ -13,6 +13,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -276,10 +277,56 @@ static UINT g_swap_flags;   /* the swap chain's creation flags */
 static int  g_tearing;      /* created with ALLOW_TEARING */
 static int  g_vrr;          /* rhi_swapchain_set_vrr */
 
+static IDXGIAdapter1 *pick_high_perf_adapter(void)
+{
+    const char *pref = getenv("RECOMP_GPU_ADAPTER");
+    IDXGIFactory1 *factory = NULL;
+    IDXGIAdapter1 *best = NULL;
+    DXGI_ADAPTER_DESC1 best_desc;
+    SIZE_T best_vram = 0;
+    UINT i = 0;
+    IDXGIAdapter1 *cand = NULL;
+
+    if (pref && strcmp(pref, "default") == 0)
+        return NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) || !factory)
+        return NULL;
+
+    memset(&best_desc, 0, sizeof(best_desc));
+    while (IDXGIFactory1_EnumAdapters1(factory, i++, &cand) == S_OK) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(cand, &desc)) &&
+            !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            if (!best || desc.DedicatedVideoMemory > best_vram) {
+                if (best)
+                    IDXGIAdapter1_Release(best);
+                best = cand;
+                best_desc = desc;
+                best_vram = desc.DedicatedVideoMemory;
+                cand = NULL;
+            }
+        }
+        if (cand) {
+            IDXGIAdapter1_Release(cand);
+            cand = NULL;
+        }
+    }
+    IDXGIFactory1_Release(factory);
+    if (best) {
+        fprintf(stderr, "[RHI] d3d11 adapter: %ls (%llu MB dedicated VRAM)\n",
+                best_desc.Description,
+                (unsigned long long)(best_desc.DedicatedVideoMemory / (1024ull * 1024ull)));
+        fflush(stderr);
+    }
+    return best;
+}
+
 static HRESULT create_device_and_swap(DXGI_SWAP_CHAIN_DESC *scd, UINT *create_flags,
                                       D3D_FEATURE_LEVEL *feature_level)
 {
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+    IDXGIAdapter1 *adapter = pick_high_perf_adapter();
+    D3D_DRIVER_TYPE dtype = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain((IDXGIAdapter *)adapter, dtype, NULL,
                                                *create_flags, NULL, 0, D3D11_SDK_VERSION,
                                                scd, &g_swap, &g_dev, feature_level, &g_ctx);
 
@@ -288,10 +335,12 @@ static HRESULT create_device_and_swap(DXGI_SWAP_CHAIN_DESC *scd, UINT *create_fl
     if (FAILED(hr) && (*create_flags & D3D11_CREATE_DEVICE_DEBUG)) {
         fprintf(stderr, "D3D8: D3D11 debug layer unavailable (0x%08lX), creating without it\n", hr);
         *create_flags &= ~(UINT)D3D11_CREATE_DEVICE_DEBUG;
-        hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+        hr = D3D11CreateDeviceAndSwapChain((IDXGIAdapter *)adapter, dtype, NULL,
                                            *create_flags, NULL, 0, D3D11_SDK_VERSION,
                                            scd, &g_swap, &g_dev, feature_level, &g_ctx);
     }
+    if (adapter)
+        IDXGIAdapter1_Release(adapter);
     return hr;
 }
 
@@ -352,6 +401,20 @@ static int d_device_create(const RhiDeviceDesc *dd)
         g_dev = NULL;
         g_ctx = NULL;
         return -1;
+    }
+    {
+        IDXGIDevice1 *dxgi_dev = NULL;
+        UINT max_lat = 1;
+        const char *lat_env = getenv("RECOMP_MAX_FRAME_LATENCY");
+        if (lat_env && *lat_env) {
+            long v = strtol(lat_env, NULL, 10);
+            if (v >= 1 && v <= 16)
+                max_lat = (UINT)v;
+        }
+        if (SUCCEEDED(ID3D11Device_QueryInterface(g_dev, &IID_IDXGIDevice1, (void **)&dxgi_dev)) && dxgi_dev) {
+            IDXGIDevice1_SetMaximumFrameLatency(dxgi_dev, max_lat);
+            IDXGIDevice1_Release(dxgi_dev);
+        }
     }
     if (make_back_buffer_view() != 0) {
         fprintf(stderr, "D3D8: the swap chain's back buffer has no render-target view\n");

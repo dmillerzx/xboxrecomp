@@ -441,6 +441,7 @@ BOOL d3d8_combiners_prepare_draw(void);
  * on the next prepare_draw call.
  */
 void d3d8_combiners_mark_dirty(void);
+void d3d8_combiners_mark_cb_dirty(void);
 
 /**
  * Set the current pixel shader token.
@@ -458,6 +459,12 @@ DWORD d3d8_combiners_get_pixel_shader(void);
  * Get whether a combiner pixel shader is currently active.
  */
 BOOL d3d8_combiners_active(void);
+
+/**
+ * Bitmask of texture stages (bits 0..3) sampled by the active combiner pixel
+ * shader (0xF when combiners are inactive).
+ */
+DWORD d3d8_combiners_stage_mask(void);
 
 #ifdef __cplusplus
 }

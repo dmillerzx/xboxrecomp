@@ -18,6 +18,7 @@
 
 #include "d3d8_internal.h"
 #include "d3d8_fvf.h"
+#include "d3d8_vsh.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -481,9 +482,11 @@ static const char g_ps_tail[] =
     "\n"
     "    // Fog blending\n"
     "    if (PSFlags & 32u)\n"  /* vertex fog under a program: input.fog is its fog coordinate */
-    "        current.rgb = lerp(FogColor.rgb, current.rgb, program_fog(input.fog));\n"
+    "        current.rgb = lerp(FogColor.rgb, current.rgb, "
+    D3D8_VSH_FOG_IS_UNWRITTEN("input.fog") " ? 1.0 : program_fog(input.fog));\n"
     "    else if (PSFlags & 2u)\n"  /* vertex fog: input.fog is the fog factor */
-    "        current.rgb = lerp(FogColor.rgb, current.rgb, input.fog);\n"
+    "        current.rgb = lerp(FogColor.rgb, current.rgb, "
+    D3D8_VSH_FOG_IS_UNWRITTEN("input.fog") " ? 1.0 : input.fog);\n"
     "\n"
     "    if (PSFlags & 8u) {\n"  /* table fog: compute fog per-pixel from view-space depth */
     "        float dist = (PSFlags & 16u) ? length(input.viewpos.xyz) : -input.viewpos.z;\n"
@@ -1154,6 +1157,11 @@ static void ff_vs_prepare_draw(DWORD fvf)
                 cb->tex_mat[i][0] = cb->tex_mat[i][5] = cb->tex_mat[i][10] = cb->tex_mat[i][15] = 1.0f;
             }
             cb->texcoord_index[i] = ts ? ts[D3DTSS_TEXCOORDINDEX] : (UINT)i;
+            /* A stage reads a coordinate set no higher than its own number:
+             * one that names a later set gets its own (sorin-c 2c2b313). */
+            if ((cb->texcoord_index[i] & 0xFFFF0000u) == 0 &&
+                (cb->texcoord_index[i] & 0xFFFFu) > i)
+                cb->texcoord_index[i] = (UINT)i;
         }
 
         rhi_buffer_unmap(g_vs_cb);

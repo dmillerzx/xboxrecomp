@@ -1253,6 +1253,10 @@ void xbox_D3D8SetWideFrames(BOOL wide);
  * with xbox_D3D8SetWideFrames. Call once; without widescreen, nothing. */
 void xbox_D3D8SetWideFramesAuto(BOOL on);
 
+/* Optional per-frame callback invoked after each presented frame (e.g. for
+ * title-specific camera/weapon FOV hooks). Pass NULL to clear. */
+void xbox_D3D8SetFrameCallback(void (*fn)(void));
+
 /* The window now fills its screen (borderless fullscreen), or no longer
  * does. While it does, and the vrr setting allows (RECOMP_VRR, on by
  * default), frames are presented for a variable-refresh display

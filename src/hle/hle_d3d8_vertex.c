@@ -57,9 +57,11 @@ void hle_d3d8_shadow_draw_indexed(uint32_t xpt, uint32_t count, const uint16_t *
 void hle_d3d8_shadow_set_first_vertex(uint32_t first);
 void hle_d3d8_apply_pending_textures(void);   /* hle_d3d8_texture.c */
 void hle_d3d8_apply_pending_constants(void);  /* below */
+extern uint32_t g_hle_tex_queue_n;                        /* hle_d3d8_texture.c */
 void hle_d3d8_texture_queue_reach(uint32_t addr);         /* hle_d3d8_texture.c */
 void hle_d3d8_texture_queue_flush(void);
 int  hle_d3d8_texture_queue_span(uint32_t lo, uint32_t hi);
+static inline int guest_readable(uint32_t va, uint64_t bytes);
 static uint32_t push_position(void);
 static int pb_on(void);
 int  hle_d3d8_pb_inline_on(void);
@@ -897,32 +899,56 @@ static void flush_simple_states(void)
     g_simple_n = 0;
 }
 
+static int g_pb_prof = -1;
+static long long g_pb_prof_ticks;
+
+void hle_d3d8_pb_profile_report(unsigned long frames)
+{
+    LARGE_INTEGER qpf;
+    double ms;
+    if (g_pb_prof <= 0 || !frames) {
+        g_pb_prof_ticks = 0;
+        return;
+    }
+    QueryPerformanceFrequency(&qpf);
+    ms = 1000.0 / (double)qpf.QuadPart / (double)frames;
+    fprintf(stderr, "[HLE-PROF] pb_sync %.2f ms/f\n", (double)g_pb_prof_ticks * ms);
+    g_pb_prof_ticks = 0;
+}
+
 void hle_d3d8_push_constants_sync(void)
 {
+    static uint32_t last_dev;
     uint32_t device, put, va, ret = 0, words = 0;
     int jumps = 0;
-    int inl = hle_d3d8_pb_inline_on();
-    /* Not re-entrant: an immediate-mode draw from the walk goes through
-     * hle_d3d8_shadow_draw, which syncs before drawing. The walk in progress
-     * is already applying everything in order, so the nested call has
-     * nothing to do -- and starting again from g_pb_scan, which only moves
-     * when a walk ends, would replay the same span and recurse until the
-     * stack ran out. Per thread, as the walk is. */
-    if (walking)
+    int inl, ltcg, trace_pb, trace_surf;
+    LARGE_INTEGER pbt0, pbt1;
+    if (walking || !hle_var_D3D_g_pDevice || !hle_d3d8_shadow_device())
         return;
-
-    if (!pb_on() || !hle_var_D3D_g_pDevice || !hle_d3d8_shadow_device())
+    if (!pb_on())
         return;
     device = HLE_MEM32(hle_var_D3D_g_pDevice);
-    if (!device || !guest_readable(device, 4u))
+    if (!device || (device != last_dev && !guest_readable(device, 4u)))
         return;
+    last_dev = device;
     put = HLE_MEM32(device);
+    if (put == g_pb_scan && g_pb_scan)
+        return;
     if (!put || !guest_readable(put, 4u))
         return;
     if (!g_pb_scan) {
         g_pb_scan = put;
         return;
     }
+    if (g_pb_prof < 0) {
+        const char *v = getenv("RECOMP_STAGE_PROFILE");
+        g_pb_prof = (v && v[0] == '1') ? 1 : 0;
+    }
+    inl = hle_d3d8_pb_inline_on();
+    ltcg = inl ? hle_d3d8_title_ltcg() : 0;
+    trace_pb = pb_trace();
+    trace_surf = pb_surface_trace();
+    if (g_pb_prof) QueryPerformanceCounter(&pbt0);
     g_pb_walks++;
     walking = 1;
     va = g_pb_scan;
@@ -937,7 +963,7 @@ void hle_d3d8_push_constants_sync(void)
             uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu) : (w & 0x1FFFFFFCu);
             if (++jumps > PB_MAX_JUMPS)
                 goto resync;
-            if (pb_trace())
+            if (trace_pb)
                 fprintf(stderr, "[PB swap %lu] 0x%08X jump -> 0x%08X\n",
                         hle_d3d8_shadow_swaps(), va, CONTIG_BASE | (target & 0x0FFFFFFFu));
             va = CONTIG_BASE | (target & 0x0FFFFFFFu);
@@ -948,7 +974,7 @@ void hle_d3d8_push_constants_sync(void)
                 goto resync;
             ret = va + 4u;
             va = CONTIG_BASE | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
-            if (pb_trace())
+            if (trace_pb)
                 fprintf(stderr, "[PB swap %lu] call -> 0x%08X\n", hle_d3d8_shadow_swaps(), va);
             continue;
         }
@@ -963,125 +989,131 @@ void hle_d3d8_push_constants_sync(void)
             goto resync;
         count = (w >> 18) & 0x7FFu;
         method = w & 0x1FFCu;
-        if (inl)
-            hle_d3d8_texture_queue_reach(va);
-        if (pb_trace()) {
-            uint32_t k;
-            for (k = 0; k < count && k < 64u && guest_readable(va + 4u + 4u * k, 4u); k++)
-                fprintf(stderr, "[PB swap %lu] 0x%08X method 0x%04X = 0x%08X%s\n",
-                        hle_d3d8_shadow_swaps(), va, (w & 0x40000000u) ? method : method + 4u * k,
-                        HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
-            if (count > 64u)
-                fprintf(stderr, "[PB swap %lu] 0x%08X ... %u more\n", hle_d3d8_shadow_swaps(),
-                        va, count - 64u);
-        }
-        if (inl && ((method + 4u * count > PB_PROG_FIRST && method < PB_PROG_END) ||
-                    method == PB_PROG_LOAD || method == PB_PROG_START) &&
-            guest_readable(va + 4u, 4ull * count)) {
-            uint32_t k;
-            pb_flush();                  /* a start applies from here on */
-            for (k = 0; k < count; k++)
-                pb_program_method((w & 0x40000000u) ? method : method + 4u * k,
-                                  HLE_MEM32(va + 4u + 4u * k), g_w_nodraw);
-        }
-        /* Visibility tests: SET_ZPASS_PIXEL_COUNT_ENABLE opens and closes the
-         * count, GET_REPORT names the slot it is written to (hle_d3d8.c). */
-        if (inl && method + 4u * count > PB_ZPASS_ENABLE && method <= PB_GET_REPORT &&
-            guest_readable(va + 4u, 4ull * count)) {
-            uint32_t k;
-            for (k = 0; k < count; k++) {
-                uint32_t m = (w & 0x40000000u) ? method : method + 4u * k;
-                if (m == PB_ZPASS_ENABLE) {
-                    pb_flush();
-                    hle_d3d8_pb_zpass(HLE_MEM32(va + 4u + 4u * k));
-                } else if (m == PB_GET_REPORT) {
-                    hle_d3d8_pb_report(HLE_MEM32(va + 4u + 4u * k));
-                }
-            }
-        }
-        if (inl && method + 4u * count > PB_SURFACE_COLOR && method <= PB_SURFACE_ZETA &&
-            guest_readable(va + 4u, 4ull * count)) {
-            uint32_t k;
-            for (k = 0; k < count; k++) {
-                uint32_t m = (w & 0x40000000u) ? method : method + 4u * k;
-                if (m == PB_SURFACE_COLOR)
-                    g_surface_color = HLE_MEM32(va + 4u + 4u * k);
-                else if (m == PB_SURFACE_ZETA && !g_w_nodraw) {
-                    pb_flush();
-                    hle_d3d8_pb_surface(g_surface_color, HLE_MEM32(va + 4u + 4u * k));
-                }
-            }
-        }
-        if (pb_surface_trace() && method + 4u * count > 0x0200u && method < 0x0220u) {
-            uint32_t k;
-            for (k = 0; k < count && guest_readable(va + 4u + 4u * k, 4u); k++)
-                fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
-                        hle_d3d8_shadow_swaps(), (w & 0x40000000u) ? method : method + 4u * k,
-                        HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
-        }
-        if (method == PB_CONST_LOAD || (method + 4u * count > PB_CONST_FIRST &&
-                                        method < PB_CONST_END) ||
-            (inl && (method == PB_BEGIN_END || (method + 4u * count > PB_VDATA_FIRST &&
-                                                method < PB_TEX_END) ||
-                     (method + 4u * count > PB_ARRAYS_FIRST && method < PB_ARRAYS_END) ||
-                     (method >= PB_ELEM16 && method <= PB_INLINE_ARRAY) ||
-                     (method + 4u * count > PB_SIMPLE_FIRST && method < PB_SIMPLE_END) ||
-                     (method + 4u * count > PB_CLEAR_FIRST && method < PB_CLEAR_END) ||
-                     method == PB_SWATH))) {
+        {
+            uint32_t method_end = method + 4u * count;
             int noninc = (w & 0x40000000u) != 0u;
-
-            if (!guest_readable(va + 4u, 4ull * count))
-                goto resync;
-            for (i = 0; i < count; i++) {
-                uint32_t m = noninc ? method : method + 4u * i;
-                uint32_t v = HLE_MEM32(va + 4u + 4u * i);
-                if (inl && ((m >= PB_SIMPLE_FIRST && m < PB_SIMPLE_END) || m == PB_SWATH)) {
-                    if (!g_w_nodraw && hle_d3d8_title_ltcg())
-                        (void)hle_d3d8_state_store_simple(m, v);
-                    else
-                        walk_simple_state(va + 4u + 4u * i, m);
-                } else if (inl && m >= PB_CLEAR_FIRST && m < PB_CLEAR_END) {
-                    g_clear_reg[(m - PB_CLEAR_FIRST) / 4u] = v;
-                    if (pb_surface_trace())
-                        fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
-                                hle_d3d8_shadow_swaps(), m, v,
-                                g_w_nodraw ? " (replaced call)" : "");
-                    if (m == PB_CLEAR_SURFACE && !g_w_nodraw) {
+            int payload_ok = -1;
+#define PB_PAYLOAD_OK() (payload_ok >= 0 ? payload_ok : (payload_ok = guest_readable(va + 4u, 4ull * count) ? 1 : 0))
+            if (inl && g_hle_tex_queue_n)
+                hle_d3d8_texture_queue_reach(va);
+            if (trace_pb) {
+                uint32_t k;
+                for (k = 0; k < count && k < 64u && guest_readable(va + 4u + 4u * k, 4u); k++)
+                    fprintf(stderr, "[PB swap %lu] 0x%08X method 0x%04X = 0x%08X%s\n",
+                            hle_d3d8_shadow_swaps(), va, noninc ? method : method + 4u * k,
+                            HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
+                if (count > 64u)
+                    fprintf(stderr, "[PB swap %lu] 0x%08X ... %u more\n", hle_d3d8_shadow_swaps(),
+                            va, count - 64u);
+            }
+            if (inl && ((method_end > PB_PROG_FIRST && method < PB_PROG_END) ||
+                        method == PB_PROG_LOAD || method == PB_PROG_START) &&
+                PB_PAYLOAD_OK()) {
+                uint32_t k;
+                pb_flush();                  /* a start applies from here on */
+                for (k = 0; k < count; k++)
+                    pb_program_method(noninc ? method : method + 4u * k,
+                                      HLE_MEM32(va + 4u + 4u * k), g_w_nodraw);
+            }
+            /* Visibility tests: SET_ZPASS_PIXEL_COUNT_ENABLE opens and closes the
+             * count, GET_REPORT names the slot it is written to (hle_d3d8.c). */
+            if (inl && method_end > PB_ZPASS_ENABLE && method <= PB_GET_REPORT &&
+                PB_PAYLOAD_OK()) {
+                uint32_t k;
+                for (k = 0; k < count; k++) {
+                    uint32_t m = noninc ? method : method + 4u * k;
+                    if (m == PB_ZPASS_ENABLE) {
                         pb_flush();
-                        hle_d3d8_pb_clear(v, g_clear_reg[1], g_clear_reg[0],
-                                          g_clear_reg[3], g_clear_reg[4]);
+                        hle_d3d8_pb_zpass(HLE_MEM32(va + 4u + 4u * k));
+                    } else if (m == PB_GET_REPORT) {
+                        hle_d3d8_pb_report(HLE_MEM32(va + 4u + 4u * k));
                     }
-                } else if (inl && g_w_nodraw && (pb_inline_method(m) ||
-                                                 m == PB_ELEM16 || m == PB_ELEM32 ||
-                                                 m == PB_DRAW_ARRAYS || m == PB_INLINE_ARRAY)) {
-                    /* a replaced call's own draw: it draws, not the walk */
-                } else if (inl && pb_array_method(m)) {
-                    pb_flush();
-                    pb_array_apply(m, v);
-                } else if (inl && pb_inline_method(m)) {
-                    pb_flush();     /* constants first: they precede it */
-                    if (m == PB_BEGIN_END)
-                        pb_array_begin_end(v);
-                    hle_d3d8_pb_inline_method(m, v);
-                } else {
-                    pb_method(m, v);
                 }
             }
+            if (inl && method_end > PB_SURFACE_COLOR && method <= PB_SURFACE_ZETA &&
+                PB_PAYLOAD_OK()) {
+                uint32_t k;
+                for (k = 0; k < count; k++) {
+                    uint32_t m = noninc ? method : method + 4u * k;
+                    if (m == PB_SURFACE_COLOR)
+                        g_surface_color = HLE_MEM32(va + 4u + 4u * k);
+                    else if (m == PB_SURFACE_ZETA && !g_w_nodraw) {
+                        pb_flush();
+                        hle_d3d8_pb_surface(g_surface_color, HLE_MEM32(va + 4u + 4u * k));
+                    }
+                }
+            }
+            if (trace_surf && method_end > 0x0200u && method < 0x0220u) {
+                uint32_t k;
+                for (k = 0; k < count && guest_readable(va + 4u + 4u * k, 4u); k++)
+                    fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
+                            hle_d3d8_shadow_swaps(), noninc ? method : method + 4u * k,
+                            HLE_MEM32(va + 4u + 4u * k), g_w_nodraw ? " (replaced call)" : "");
+            }
+            if (method == PB_CONST_LOAD || (method_end > PB_CONST_FIRST &&
+                                            method < PB_CONST_END) ||
+                (inl && (method == PB_BEGIN_END || (method_end > PB_VDATA_FIRST &&
+                                                    method < PB_TEX_END) ||
+                         (method_end > PB_ARRAYS_FIRST && method < PB_ARRAYS_END) ||
+                         (method >= PB_ELEM16 && method <= PB_INLINE_ARRAY) ||
+                         (method_end > PB_SIMPLE_FIRST && method < PB_SIMPLE_END) ||
+                         (method_end > PB_CLEAR_FIRST && method < PB_CLEAR_END) ||
+                         method == PB_SWATH))) {
+                if (!PB_PAYLOAD_OK())
+                    goto resync;
+                for (i = 0; i < count; i++) {
+                    uint32_t m = noninc ? method : method + 4u * i;
+                    uint32_t v = HLE_MEM32(va + 4u + 4u * i);
+                    if (inl && ((m >= PB_SIMPLE_FIRST && m < PB_SIMPLE_END) || m == PB_SWATH)) {
+                        if (!g_w_nodraw && ltcg)
+                            (void)hle_d3d8_state_store_simple(m, v);
+                        else
+                            walk_simple_state(va + 4u + 4u * i, m);
+                    } else if (inl && m >= PB_CLEAR_FIRST && m < PB_CLEAR_END) {
+                        g_clear_reg[(m - PB_CLEAR_FIRST) / 4u] = v;
+                        if (trace_surf)
+                            fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
+                                    hle_d3d8_shadow_swaps(), m, v,
+                                    g_w_nodraw ? " (replaced call)" : "");
+                        if (m == PB_CLEAR_SURFACE && !g_w_nodraw) {
+                            pb_flush();
+                            hle_d3d8_pb_clear(v, g_clear_reg[1], g_clear_reg[0],
+                                              g_clear_reg[3], g_clear_reg[4]);
+                        }
+                    } else if (inl && g_w_nodraw && (pb_inline_method(m) ||
+                                                     m == PB_ELEM16 || m == PB_ELEM32 ||
+                                                     m == PB_DRAW_ARRAYS || m == PB_INLINE_ARRAY)) {
+                        /* a replaced call's own draw: it draws, not the walk */
+                    } else if (inl && pb_array_method(m)) {
+                        pb_flush();
+                        pb_array_apply(m, v);
+                    } else if (inl && pb_inline_method(m)) {
+                        pb_flush();     /* constants first: they precede it */
+                        if (m == PB_BEGIN_END)
+                            pb_array_begin_end(v);
+                        hle_d3d8_pb_inline_method(m, v);
+                    } else {
+                        pb_method(m, v);
+                    }
+                }
+            }
+#undef PB_PAYLOAD_OK
         }
         va += 4u + 4u * count;
         words += count;
     }
-    pb_flush();
-    flush_simple_states();
-    hle_d3d8_texture_queue_flush();
+    if (g_pb_run_first >= 0) pb_flush();
+    if (g_simple_n) flush_simple_states();
+    if (g_hle_tex_queue_n) hle_d3d8_texture_queue_flush();
     g_pb_scan = put;
     walking = 0;
+    if (g_pb_prof) { QueryPerformanceCounter(&pbt1); g_pb_prof_ticks += pbt1.QuadPart - pbt0.QuadPart; }
     return;
 resync:
     walking = 0;
-    pb_flush();
-    flush_simple_states();
-    hle_d3d8_texture_queue_flush();
+    if (g_pb_run_first >= 0) pb_flush();
+    if (g_simple_n) flush_simple_states();
+    if (g_hle_tex_queue_n) hle_d3d8_texture_queue_flush();
     g_pb_resyncs++;
     {
         static int said;
@@ -1096,11 +1128,11 @@ resync:
 }
 
 /* Title RAM or the contiguous window. */
-static int guest_readable(uint32_t va, uint64_t bytes)
+static inline int guest_readable(uint32_t va, uint64_t bytes)
 {
-    if (va >= 0x00010000u && (uint64_t)va + bytes <= g_xbox_total_ram)
+    if (va >= CONTIG_BASE && (uint64_t)va + bytes <= (uint64_t)CONTIG_BASE + CONTIG_SIZE)
         return 1;
-    return va >= CONTIG_BASE && (uint64_t)va + bytes <= (uint64_t)CONTIG_BASE + CONTIG_SIZE;
+    return va >= 0x00010000u && (uint64_t)va + bytes <= g_xbox_total_ram;
 }
 
 /* From hle_d3d8.c: the stream the selected program's vertices come from. */

@@ -396,7 +396,7 @@ int hle_ds3d_mix(uint32_t key, uint32_t channels, int32_t voice_volume, int forc
     lock();
     v = find(key);
     if (!v || (!v->is3d && !v->bins_set && !v->i3dl2_set && !v->filter_mode && !v->output &&
-               !v->eg_set[1])) {
+               !v->eg_set[1] && !v->frequency)) {
         if (!force) {
             unlock();
             return 0;
@@ -750,11 +750,17 @@ static void mixbins(uint32_t key, uint32_t bins, int route)
 
 static void stream_frequency(uint32_t key, uint32_t frequency)
 {
+    static int said;
     Voice *v;
     lock();
     v = get(key);
     if (v) v->frequency = frequency;
     unlock();
+    if (said < 8) {
+        said++;
+        fprintf(stderr, "[DS3D] stream %08X SetFrequency %u Hz\n", key, frequency);
+        fflush(stderr);
+    }
 }
 
 /* IDirectSoundBuffer_* (this, ..., dwApply) */

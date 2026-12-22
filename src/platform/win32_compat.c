@@ -1023,15 +1023,93 @@ BOOL ReleaseMutex(HANDLE h)
 #ifdef __linux__
 static cpu_set_t g_process_cpus;
 static int       g_process_cpus_ok;
+#ifdef __ANDROID__
+static cpu_set_t g_host_cpus;
+static int       g_host_cpus_ok;
+static int       g_guest_prime_cpu = -1;
+static int       g_host_cpus_logged = 0;
+
+static unsigned read_cpu_capacity(int cpu)
+{
+    char path[96];
+    FILE *f;
+    unsigned cap = 0;
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%u", &cap) != 1)
+            cap = 0;
+        fclose(f);
+    }
+    return cap;
+}
+#endif
 
 /* Before main, so before anything is pinned. */
 __attribute__((constructor)) static void save_process_cpus(void)
 {
     g_process_cpus_ok = sched_getaffinity(0, sizeof g_process_cpus, &g_process_cpus) == 0;
+#ifdef __ANDROID__
+    if (g_process_cpus_ok) {
+        unsigned cap[CPU_SETSIZE];
+        unsigned max_cap = 0;
+        int best = -1, i, perf_cnt = 0;
+
+        memset(cap, 0, sizeof cap);
+        for (i = 0; i < CPU_SETSIZE; i++) {
+            if (!CPU_ISSET(i, &g_process_cpus))
+                continue;
+            cap[i] = read_cpu_capacity(i);
+            if (cap[i] > max_cap) {
+                max_cap = cap[i];
+                best = i;
+            }
+        }
+        g_guest_prime_cpu = best;
+        CPU_ZERO(&g_host_cpus);
+        if (best >= 0 && max_cap > 0) {
+            /* Prefer big/perf non-prime cores (e.g. SD865 cpu 4..6) when >= 2 exist,
+             * avoiding LITTLE cores and keeping the guest prime core uncontested. */
+            for (i = 0; i < CPU_SETSIZE; i++) {
+                if (CPU_ISSET(i, &g_process_cpus) && i != best && cap[i] * 2 >= max_cap) {
+                    CPU_SET(i, &g_host_cpus);
+                    perf_cnt++;
+                }
+            }
+            if (perf_cnt < 2) {
+                CPU_ZERO(&g_host_cpus);
+                for (i = 0; i < CPU_SETSIZE; i++) {
+                    if (CPU_ISSET(i, &g_process_cpus) && i != best)
+                        CPU_SET(i, &g_host_cpus);
+                }
+            }
+        }
+        g_host_cpus_ok = CPU_COUNT(&g_host_cpus) > 0;
+    }
+#endif
 }
 
 void w32_thread_unpin(void)
 {
+#ifdef __ANDROID__
+    if (g_host_cpus_ok) {
+        const char *one = getenv("RECOMP_GUEST_ONE_CPU");
+        if (!one || one[0] != '0') {
+            sched_setaffinity(0, sizeof g_host_cpus, &g_host_cpus);
+            if (!__atomic_exchange_n(&g_host_cpus_logged, 1, __ATOMIC_RELAXED)) {
+                unsigned mask = 0;
+                int i;
+                for (i = 0; i < 32; i++) {
+                    if (CPU_ISSET(i, &g_host_cpus))
+                        mask |= (1u << i);
+                }
+                fprintf(stderr, "[THREAD] big.LITTLE host threads pinned to mask 0x%X (excluding guest cpu %d)\n",
+                        mask, g_guest_prime_cpu);
+            }
+            return;
+        }
+    }
+#endif
     if (g_process_cpus_ok)
         sched_setaffinity(0, sizeof g_process_cpus, &g_process_cpus);
 }

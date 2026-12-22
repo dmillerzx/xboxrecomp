@@ -24,12 +24,20 @@ import org.libsdl.app.SDLActivity;
  * the game, whose pad has its own Back button.
  */
 public class RecompActivity extends SDLActivity implements GameMenu.Host {
+    public static final String KEY_TITLE_LIB = "title_lib";
+    public static final String KEY_UNLOCK_ALL = "unlock_all";
+    public static final String KEY_SAVE_DIR = "save_dir";
     // src/host/android_main.c
     static native void nativeMenu(boolean open);
     static native String nativeSettings();
     static native void nativeSet(String key, String value);
 
     private GameMenu menu;
+    private boolean padSelectHeld;
+    private boolean padStartHeld;
+    private boolean padL3Held;
+    private boolean padR3Held;
+    private boolean ignoreComboRelease;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -40,6 +48,23 @@ public class RecompActivity extends SDLActivity implements GameMenu.Host {
             } catch (ErrnoException e) {
                 Log.e("xboxrecomp", "cannot pass the game folder: " + e);
             }
+        }
+        String titleLib = getIntent() != null ? getIntent().getStringExtra(KEY_TITLE_LIB) : null;
+        if (titleLib != null) {
+            try {
+                Os.setenv("RECOMP_ANDROID_TITLE_LIB_SRC", titleLib, true);
+            } catch (ErrnoException e) {
+                Log.e("xboxrecomp", "cannot pass the title library: " + e);
+            }
+        }
+        boolean unlockAll = getIntent() != null && getIntent().getBooleanExtra(KEY_UNLOCK_ALL, false);
+        try {
+            Os.setenv("RECOMP_UNLOCK_ALL", unlockAll ? "1" : "0", true);
+            String saveDir = getIntent() != null ? getIntent().getStringExtra(KEY_SAVE_DIR) : null;
+            if (saveDir != null)
+                Os.setenv("RECOMP_SAVE_DIR", saveDir, true);
+        } catch (ErrnoException e) {
+            Log.e("xboxrecomp", "cannot pass unlock/save settings: " + e);
         }
         super.onCreate(state);
         menu = new GameMenu(this, this);
@@ -56,12 +81,48 @@ public class RecompActivity extends SDLActivity implements GameMenu.Host {
                (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
 
+    private static boolean isComboKey(int code) {
+        return code == KeyEvent.KEYCODE_BUTTON_SELECT ||
+               code == KeyEvent.KEYCODE_BUTTON_START ||
+               code == KeyEvent.KEYCODE_BUTTON_THUMBL ||
+               code == KeyEvent.KEYCODE_BUTTON_THUMBR;
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (menu != null && e.getKeyCode() == KeyEvent.KEYCODE_BACK && !fromPad(e)) {
-            if (e.getAction() == KeyEvent.ACTION_UP)
+        int code = e.getKeyCode();
+        int action = e.getAction();
+        if (menu != null && code == KeyEvent.KEYCODE_BACK && !fromPad(e)) {
+            if (action == KeyEvent.ACTION_UP)
                 menu.toggle();
             return true;
+        }
+        if (menu != null && isComboKey(code)) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (code == KeyEvent.KEYCODE_BUTTON_SELECT) padSelectHeld = true;
+                else if (code == KeyEvent.KEYCODE_BUTTON_START) padStartHeld = true;
+                else if (code == KeyEvent.KEYCODE_BUTTON_THUMBL) padL3Held = true;
+                else if (code == KeyEvent.KEYCODE_BUTTON_THUMBR) padR3Held = true;
+
+                if ((padSelectHeld && padStartHeld) || (padL3Held && padR3Held)) {
+                    if (!ignoreComboRelease) {
+                        ignoreComboRelease = true;
+                        menu.toggle();
+                    }
+                    return true;
+                }
+            } else if (action == KeyEvent.ACTION_UP) {
+                if (code == KeyEvent.KEYCODE_BUTTON_SELECT) padSelectHeld = false;
+                else if (code == KeyEvent.KEYCODE_BUTTON_START) padStartHeld = false;
+                else if (code == KeyEvent.KEYCODE_BUTTON_THUMBL) padL3Held = false;
+                else if (code == KeyEvent.KEYCODE_BUTTON_THUMBR) padR3Held = false;
+
+                if (ignoreComboRelease) {
+                    if (!padSelectHeld && !padStartHeld && !padL3Held && !padR3Held)
+                        ignoreComboRelease = false;
+                    return true;
+                }
+            }
         }
         if (menu != null && menu.isOpen())
             return menu.onKey(e);
@@ -73,6 +134,12 @@ public class RecompActivity extends SDLActivity implements GameMenu.Host {
         // The gesture, on systems that send it this way rather than as a key.
         if (menu != null)
             menu.toggle();
+    }
+
+    @Override
+    protected void onPause() {
+        padSelectHeld = padStartHeld = padL3Held = padR3Held = ignoreComboRelease = false;
+        super.onPause();
     }
 
     @Override

@@ -34,6 +34,7 @@
 
 #include "d3d8_internal.h"
 #include "d3d8_combiners.h"
+#include "d3d8_vsh.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -904,8 +905,15 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
      * per-channel fog weight, with FC0 = 0x80008000, and draw with fog off.
      * Taken from the vertex fog of 0, that pulled the green channel halfway
      * to the fog colour on every skater: magenta skin, purple clothes. */
+    /* A program that never writes oFog delivers D3D8_VSH_FOG_UNWRITTEN, whose
+     * value depends on D3DRS_FOGENABLE (1 with fog on, 0 with it off — TSFP
+     * draws particle flashes/explosions without writing oFog and with fog off,
+     * blending fog.a * fog_color + (1 - fog.a) * r0). A written oFog is used
+     * as saturate(input.fog) even when fog_enable is off (TSFP guns/hands/cave),
+     * or through the table fog equations when fog_enable is on. */
     EMIT("float fog_factor(PS_IN input) {\n");
-    EMIT("    if (fog_enable == 0u) return 1.0;\n");
+    EMIT("    if (" D3D8_VSH_FOG_IS_UNWRITTEN("input.fog") ") return fog_enable != 0u ? 1.0 : 0.0;\n");
+    EMIT("    if (fog_enable == 0u) return saturate(input.fog);\n");
     EMIT("    if (fog_src.x == 0u) return saturate(input.fog);\n");
     EMIT("    float d = input.fog;\n");
     EMIT("    if (fog_src.x == 2u) d = fog_src.y ? length(input.viewpos.xyz) : -input.viewpos.z;\n");
@@ -1472,6 +1480,11 @@ HRESULT d3d8_combiners_init(void)
     return S_OK;
 }
 
+static NV2APSConstants g_last_cb;
+static BOOL g_last_cb_valid = FALSE;
+static BOOL g_cb_dirty = TRUE;
+static int g_last_cb_program = -1;
+
 void d3d8_combiners_shutdown(void)
 {
     int i;
@@ -1484,6 +1497,9 @@ void d3d8_combiners_shutdown(void)
     }
     memset(g_cache, 0, sizeof(g_cache));
     forget_last_shaders();
+    g_last_cb_valid = FALSE;
+    g_cb_dirty = TRUE;
+    g_last_cb_program = -1;
 
     rhi_buffer_destroy(g_combiner_cb);
     g_combiner_cb = NULL;
@@ -1516,6 +1532,12 @@ BOOL d3d8_combiners_active(void)
 void d3d8_combiners_mark_dirty(void)
 {
     g_dirty = TRUE;
+    g_cb_dirty = TRUE;
+}
+
+void d3d8_combiners_mark_cb_dirty(void)
+{
+    g_cb_dirty = TRUE;
 }
 
 BOOL d3d8_combiners_prepare_draw(void)
@@ -1538,6 +1560,7 @@ BOOL d3d8_combiners_prepare_draw(void)
     if (g_dirty) {
         d3d8_combiners_parse_token(g_ps_token, rs, &g_combiner_state);
         g_dirty = FALSE;
+        g_cb_dirty = TRUE;
         forget_last_shaders();
     }
 
@@ -1621,108 +1644,105 @@ BOOL d3d8_combiners_prepare_draw(void)
     /* Bind the combiner pixel shader */
     rhi_set_shader(RHI_STAGE_PIXEL, ps);
 
-    /* Update the PS constant buffer with current values.
-     *
-     * Even though the shader structure doesn't change, the constant
-     * values (C0, C1, fog, alpha ref) can change every frame via
-     * render state writes. So we always re-upload. */
-    mapped = rhi_buffer_map(g_combiner_cb, RHI_MAP_WRITE_DISCARD);
-    if (mapped) {
-        NV2APSConstants *cb = (NV2APSConstants *)mapped;
+    /* Update the PS constant buffer only when dirty or program mode switches. */
+    {
+        int program = d3d8_shaders_draw_is_program();
+        if (g_cb_dirty || !g_last_cb_valid || program != g_last_cb_program) {
+            NV2APSConstants next_cb;
+            NV2APSConstants *cb = &next_cb;
+            memset(cb, 0, sizeof(*cb));
 
-        /* Per-stage constants */
-        for (i = 0; i < NV2A_MAX_COMBINER_STAGES; i++) {
-            d3dcolor_to_float4(g_combiner_state.c0[i], cb->c0[i]);
-            d3dcolor_to_float4(g_combiner_state.c1[i], cb->c1[i]);
-        }
-
-        /* Final combiner constants */
-        d3dcolor_to_float4(g_combiner_state.final_c0, cb->final_c0);
-        d3dcolor_to_float4(g_combiner_state.final_c1, cb->final_c1);
-
-        /* Fog color from render state */
-        d3dcolor_to_float4(rs[D3DRS_FOGCOLOR], cb->fog_color);
-
-        /* Alpha test parameters */
-        cb->alpha_ref = rs[D3DRS_ALPHAREF] / 255.0f;
-        cb->alpha_func = rs[D3DRS_ALPHAFUNC];
-        cb->alpha_test_enable = rs[D3DRS_ALPHATESTENABLE] ? 1 : 0;
-        cb->fog_enable = rs[D3DRS_FOGENABLE] ? 1 : 0;
-        cb->fog_src = NV2A_FOG_SRC_FACTOR;
-        cb->fog_range = 0;
-        memset(cb->fog_pad, 0, sizeof cb->fog_pad);
-        memset(cb->fog_params, 0, sizeof cb->fog_params);
-        if (rs[D3DRS_FOGENABLE]) {
-            int program = d3d8_shaders_draw_is_program();
-            memcpy(&cb->fog_params[0], &rs[D3DRS_FOGSTART], sizeof(float));
-            memcpy(&cb->fog_params[1], &rs[D3DRS_FOGEND], sizeof(float));
-            memcpy(&cb->fog_params[2], &rs[D3DRS_FOGDENSITY], sizeof(float));
-            cb->fog_params[3] = (float)rs[D3DRS_FOGTABLEMODE];
-            cb->fog_range = rs[D3DRS_RANGEFOGENABLE] ? 1 : 0;
-            /* Only table fog is mapped here. With no table mode a program's
-             * oFog stays the factor itself, as D3D vertex fog has it: mapped
-             * linearly through start..end, Need for Speed Underground 2's
-             * world (fog on, FOGTABLEMODE NONE) came out the fog colour,
-             * a black screen. */
-            if (rs[D3DRS_FOGTABLEMODE] != D3DFOG_NONE)
-                cb->fog_src = program ? NV2A_FOG_SRC_PROGRAM_TABLE : NV2A_FOG_SRC_VIEW_TABLE;
-        }
-        for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
-            IDirect3DBaseTexture8 *tex = d3d8_GetStageTexture(i);
-            D3DFORMAT format = d3d8_base_format(tex);
-            UINT w = 0, h = 0;
-
-            cb->alpha_only[i] = format == D3DFMT_A8 || format == D3DFMT_LIN_A8;
-            /* Linear textures are addressed in texels on the NV2A; see
-             * NV2APSConstants.tex_scale. */
-            cb->tex_scale[i][0] = cb->tex_scale[i][1] = 1.0f;
-            cb->tex_scale[i][2] = cb->tex_scale[i][3] = 0.0f;
-            if (tex && d3d8_format_is_linear(format) && d3d8_base_size(tex, &w, &h) && w && h) {
-                cb->tex_scale[i][0] = 1.0f / (float)w;
-                cb->tex_scale[i][1] = 1.0f / (float)h;
+            /* Per-stage constants */
+            for (i = 0; i < NV2A_MAX_COMBINER_STAGES; i++) {
+                d3dcolor_to_float4(g_combiner_state.c0[i], cb->c0[i]);
+                d3dcolor_to_float4(g_combiner_state.c1[i], cb->c1[i]);
             }
-            /* The host holds depth 0..1; the title's r/q is in the format's
-             * own range, as the NV2A compares. */
-            switch (format) {
-            case D3DFMT_D24S8: case D3DFMT_LIN_D24S8:
-                cb->shadow_max[i] = 16777215.0f; break;
-            case D3DFMT_D16: case D3DFMT_LIN_D16:
-                cb->shadow_max[i] = 65535.0f; break;
-            default:
-                cb->shadow_max[i] = 1.0f; break;
-            }
-        }
-        {
-            static int swap = -1;
 
-            if (swap < 0) {
-                const char *v = getenv("RECOMP_D3D8_SHADOW_SWAP");
-                swap = (v && v[0] == '1') ? 1 : 0;
-            }
-            static int view = -1;
+            /* Final combiner constants */
+            d3dcolor_to_float4(g_combiner_state.final_c0, cb->final_c0);
+            d3dcolor_to_float4(g_combiner_state.final_c1, cb->final_c1);
 
-            if (view < 0) {
-                const char *v = getenv("RECOMP_D3D8_SHADOW_VIEW");
-                view = v ? atoi(v) : 0;
+            /* Fog color from render state */
+            d3dcolor_to_float4(rs[D3DRS_FOGCOLOR], cb->fog_color);
+
+            /* Alpha test parameters */
+            cb->alpha_ref = rs[D3DRS_ALPHAREF] / 255.0f;
+            cb->alpha_func = rs[D3DRS_ALPHAFUNC];
+            cb->alpha_test_enable = rs[D3DRS_ALPHATESTENABLE] ? 1 : 0;
+            cb->fog_enable = rs[D3DRS_FOGENABLE] ? 1 : 0;
+            cb->fog_src = NV2A_FOG_SRC_FACTOR;
+            cb->fog_range = 0;
+            if (rs[D3DRS_FOGENABLE]) {
+                memcpy(&cb->fog_params[0], &rs[D3DRS_FOGSTART], sizeof(float));
+                memcpy(&cb->fog_params[1], &rs[D3DRS_FOGEND], sizeof(float));
+                memcpy(&cb->fog_params[2], &rs[D3DRS_FOGDENSITY], sizeof(float));
+                cb->fog_params[3] = (float)rs[D3DRS_FOGTABLEMODE];
+                cb->fog_range = rs[D3DRS_RANGEFOGENABLE] ? 1 : 0;
+                if (rs[D3DRS_FOGTABLEMODE] != D3DFOG_NONE)
+                    cb->fog_src = program ? NV2A_FOG_SRC_PROGRAM_TABLE : NV2A_FOG_SRC_VIEW_TABLE;
             }
-            cb->shadow_func = rs[D3DRS_SHADOWFUNC];
-            cb->shadow_swap = (UINT)swap;
-            cb->shadow_pad[0] = (UINT)view;     /* shadow_func.z in the HLSL */
-            /* Say once what the first shadow-map draw compares with. */
             for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
-                static int said;
-                if (g_combiner_state.shadow[i] && !said) {
-                    said = 1;
-                    fprintf(stderr, "NV2A combiners: shadow map on stage %d, mode %d, "
-                            "SHADOWFUNC %lu (0 = unset)%s\n", i,
-                            (int)g_combiner_state.tex_mode[i], (unsigned long)rs[D3DRS_SHADOWFUNC],
-                            swap ? ", compare reversed" : "");
-                    fflush(stderr);
+                IDirect3DBaseTexture8 *tex = d3d8_GetStageTexture(i);
+                D3DFORMAT format = d3d8_base_format(tex);
+                UINT w = 0, h = 0;
+
+                cb->alpha_only[i] = format == D3DFMT_A8 || format == D3DFMT_LIN_A8;
+                cb->tex_scale[i][0] = cb->tex_scale[i][1] = 1.0f;
+                cb->tex_scale[i][2] = cb->tex_scale[i][3] = 0.0f;
+                if (tex && d3d8_format_is_linear(format) && d3d8_base_size(tex, &w, &h) && w && h) {
+                    cb->tex_scale[i][0] = 1.0f / (float)w;
+                    cb->tex_scale[i][1] = 1.0f / (float)h;
+                }
+                switch (format) {
+                case D3DFMT_D24S8: case D3DFMT_LIN_D24S8:
+                    cb->shadow_max[i] = 16777215.0f; break;
+                case D3DFMT_D16: case D3DFMT_LIN_D16:
+                    cb->shadow_max[i] = 65535.0f; break;
+                default:
+                    cb->shadow_max[i] = 1.0f; break;
                 }
             }
-        }
+            {
+                static int swap = -1;
 
-        rhi_buffer_unmap(g_combiner_cb);
+                if (swap < 0) {
+                    const char *v = getenv("RECOMP_D3D8_SHADOW_SWAP");
+                    swap = (v && v[0] == '1') ? 1 : 0;
+                }
+                static int view = -1;
+
+                if (view < 0) {
+                    const char *v = getenv("RECOMP_D3D8_SHADOW_VIEW");
+                    view = v ? atoi(v) : 0;
+                }
+                cb->shadow_func = rs[D3DRS_SHADOWFUNC];
+                cb->shadow_swap = (UINT)swap;
+                cb->shadow_pad[0] = (UINT)view;     /* shadow_func.z in the HLSL */
+                for (i = 0; i < NV2A_MAX_TEXTURES; i++) {
+                    static int said;
+                    if (g_combiner_state.shadow[i] && !said) {
+                        said = 1;
+                        fprintf(stderr, "NV2A combiners: shadow map on stage %d, mode %d, "
+                                "SHADOWFUNC %lu (0 = unset)%s\n", i,
+                                (int)g_combiner_state.tex_mode[i], (unsigned long)rs[D3DRS_SHADOWFUNC],
+                                swap ? ", compare reversed" : "");
+                        fflush(stderr);
+                    }
+                }
+            }
+
+            if (!g_last_cb_valid || memcmp(&next_cb, &g_last_cb, sizeof(next_cb)) != 0) {
+                mapped = rhi_buffer_map(g_combiner_cb, RHI_MAP_WRITE_DISCARD);
+                if (mapped) {
+                    memcpy(mapped, &next_cb, sizeof(next_cb));
+                    rhi_buffer_unmap(g_combiner_cb);
+                    g_last_cb = next_cb;
+                    g_last_cb_valid = TRUE;
+                }
+            }
+            g_cb_dirty = FALSE;
+            g_last_cb_program = program;
+        }
     }
 
     /* Bind the constant buffer to PS slot 0 */
@@ -1732,4 +1752,16 @@ BOOL d3d8_combiners_prepare_draw(void)
     g_frame_counter++;
 
     return TRUE;
+}
+
+DWORD d3d8_combiners_stage_mask(void)
+{
+    DWORD mask = 0;
+    int i;
+    if (!d3d8_combiners_active())
+        return 0xFu;
+    for (i = 0; i < NV2A_MAX_TEXTURES; i++)
+        if (g_combiner_state.tex_mode[i] != NV2A_TEXMODE_NONE)
+            mask |= 1u << i;
+    return mask;
 }

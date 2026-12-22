@@ -1251,3 +1251,49 @@ HLE_EXPORT(CDirectSoundStream_SetVolume)
     }
     HLE_RETURN(DS_OK);
 }
+
+HLE_ORIGINAL(IDirectSoundStream_SetFormat);
+HLE_EXPORT(IDirectSoundStream_SetFormat)
+{
+    static int said;
+    uint32_t object = HLE_ARG(0), pwfx = HLE_ARG(1);
+
+    if (hle_original_IDirectSoundStream_SetFormat)
+        HLE_CALL_ORIGINAL(IDirectSoundStream_SetFormat);
+    else
+        HLE_RETURN(DS_OK);
+
+    if ((int32_t)g_eax >= 0 && pwfx && guest_readable(pwfx, 16u)) {
+        const uint8_t *wfx = (const uint8_t *)HLE_PTR(pwfx);
+        uint32_t tag      = *(const uint16_t *)(wfx + 0u);
+        uint32_t channels = *(const uint16_t *)(wfx + 2u);
+        uint32_t rate     = *(const uint32_t *)(wfx + 4u);
+        uint32_t align    = *(const uint16_t *)(wfx + 12u);
+        uint32_t bits     = *(const uint16_t *)(wfx + 14u);
+        Stream *s;
+        lock();
+        s = find_by_object(object);
+        if (!s) s = find_by_iface(object);
+        if (s && (s->tag != tag || s->channels != channels || s->rate != rate ||
+                  s->bits != bits || s->align != align)) {
+            s->tag = tag;
+            s->channels = channels;
+            s->rate = rate;
+            s->align = align;
+            s->bits = bits;
+            s->output = (tag == TAG_PCM && (channels == 1u || channels == 2u) &&
+                         (bits == 8u || bits == 16u) && rate > 0u) ||
+                        (tag == TAG_ADPCM && (channels == 1u || channels == 2u) &&
+                         bits == 4u && rate > 0u && align == XBOX_ADPCM_BLOCK_BYTES * channels);
+            reset_voice(s);
+            s->play_anchored = 0;
+            if (said < 16) {
+                said++;
+                fprintf(stderr, "[DSOUND] stream %08X SetFormat: tag %04X %u ch %u Hz %u bit align %u%s\n",
+                        s->iface, tag, channels, rate, bits, align, s->output ? " output" : "");
+                fflush(stderr);
+            }
+        }
+        unlock();
+    }
+}

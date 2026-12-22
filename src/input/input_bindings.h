@@ -16,11 +16,23 @@
 #ifndef XBOXRECOMP_INPUT_BINDINGS_H
 #define XBOXRECOMP_INPUT_BINDINGS_H
 
+#include <stddef.h>
 #include "xinput_xbox.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define RECOMP_CONTROL_PROFILES 4
+
+/* Format current title's active control profile as semicolon-separated
+ * key=value pairs (for the in-game GameMenu). */
+void recomp_controls_format_settings(char *out, size_t n);
+
+/* Apply one live control option (or switch/reset profile slot) immediately
+ * in memory and persist to <user_dir>/titles/<TITLE_ID>_controls.conf.
+ * Returns 1 if key was a controls key, 0 otherwise. */
+int recomp_controls_set_option(const char *key, const char *value);
 
 /* Load the config, once. Safe to call from anywhere and from any thread that
  * reaches it first; later calls do nothing. Logs one line naming the file it
@@ -60,6 +72,7 @@ void recomp_bindings_rumble(unsigned port, unsigned short low, unsigned short hi
 enum {
     RECOMP_MOUSE_LEFT, RECOMP_MOUSE_RIGHT, RECOMP_MOUSE_MIDDLE,
     RECOMP_MOUSE_X1, RECOMP_MOUSE_X2,
+    RECOMP_MOUSE_WHEEL_UP, RECOMP_MOUSE_WHEEL_DOWN,
     RECOMP_MOUSE_BUTTONS
 };
 
@@ -70,6 +83,7 @@ int  recomp_mouse_look(void);
  * mouse look is on. */
 void recomp_mouse_move(float dx, float dy);
 void recomp_mouse_button(int button, int down);
+void recomp_mouse_wheel(float dy);
 /* The window lost the focus or the pointer: every button up, and motion
  * not yet read is dropped, so nothing is left held or moving. */
 void recomp_mouse_release(void);

@@ -33,8 +33,8 @@ static __inline DWORD xbox_clear_flags_to_host(uint32_t xbox_flags)
 {
     DWORD host = 0;
 
-    if (xbox_flags & 0xF0)
-        host |= D3DCLEAR_TARGET;
+    if (xbox_flags & 0xF0u)
+        host |= D3DCLEAR_TARGET | (xbox_flags & 0xF0u);
     if (xbox_flags & 0x01)
         host |= D3DCLEAR_ZBUFFER;
     if (xbox_flags & 0x02)

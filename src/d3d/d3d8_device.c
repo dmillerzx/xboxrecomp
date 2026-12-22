@@ -513,6 +513,252 @@ static uint32_t g_2d_tag;
 /* The edge a squeezed draw is anchored to: LEFT, RIGHT or CENTRE. The
  * title's placement for LEFT and RIGHT; chosen per draw for SIDE. */
 static int      g_2d_anchor = XBOX_D3D8_2D_CENTRE;
+/* Pre-clear backbuffer draws copied by CopyBackBufferRectToTexture (e.g. TS2
+ * weapon viewfinders) must not be squeezed or shifted by 16:9 2D placement. */
+static BOOL     g_rect_screencopy_seen;
+static BOOL     g_scene_cleared_this_frame;
+static struct {
+    RhiImage     *img;
+    RhiView      *srv;
+    RhiImageDesc  desc;
+    RhiImage     *src_target;
+    int           dirty;
+} g_feedback;
+static unsigned long g_feedback_copies;
+
+typedef struct {
+    UINT      w, h;
+    RhiImage *img, *depth;
+    RhiView  *rtv, *srv, *dsv;
+} DynResLevel;
+
+static struct {
+    BOOL          enabled;
+    int           level;    /* 0 = full res, 1 = mid (1.5x), 2 = lo (1x) */
+    int           count;
+    DynResLevel   levels[3];
+    RhiView      *hi_auto_dsv;
+    LARGE_INTEGER frame_start, qpf;
+    int           slow_frames, fast_frames, hold_frames;
+} g_dyn_res;
+
+static void apply_host_viewport(void);
+
+static void dyn_res_apply(int want)
+{
+    D3D8DeviceState *s = &g_device_state;
+    const DynResLevel *lv;
+
+    if (want < 0) want = 0;
+    if (want >= g_dyn_res.count) want = g_dyn_res.count - 1;
+    if (want == g_dyn_res.level)
+        return;
+    if (g_auto_ds && !g_dyn_res.hi_auto_dsv)
+        g_dyn_res.hi_auto_dsv = g_auto_ds->dsv;
+    g_dyn_res.level = want;
+    lv = &g_dyn_res.levels[want];
+    s->width           = lv->w;
+    s->height          = lv->h;
+    s->rhi_scene_image = lv->img;
+    s->rhi_default_rtv = lv->rtv;
+    s->rhi_scene_srv   = lv->srv;
+    s->depth_image     = lv->depth;
+    s->depth_view      = lv->dsv;
+    if (g_auto_ds) {
+        g_auto_ds->width  = s->width;
+        g_auto_ds->height = s->height;
+        g_auto_ds->image  = s->depth_image;
+        g_auto_ds->dsv    = (want == 0 && g_dyn_res.hi_auto_dsv) ? g_dyn_res.hi_auto_dsv : lv->dsv;
+    }
+    rhi_set_render_target(g_cur_rt ? g_cur_rt->rtv : s->rhi_default_rtv,
+                          g_cur_ds ? g_cur_ds->dsv : s->depth_view);
+    apply_host_viewport();
+}
+
+static void dyn_res_free_level(DynResLevel *lv)
+{
+    if (lv->dsv)   rhi_view_destroy(lv->dsv);
+    if (lv->depth) rhi_image_destroy(lv->depth);
+    if (lv->srv)   rhi_view_destroy(lv->srv);
+    if (lv->rtv)   rhi_view_destroy(lv->rtv);
+    if (lv->img)   rhi_image_destroy(lv->img);
+    memset(lv, 0, sizeof *lv);
+}
+
+static int dyn_res_alloc_level(DynResLevel *lv, UINT w, UINT h)
+{
+    RhiImageDesc sd, dd;
+
+    memset(lv, 0, sizeof *lv);
+    lv->w = w;
+    lv->h = h;
+
+    memset(&sd, 0, sizeof sd);
+    sd.type = RHI_IMAGE_2D;
+    sd.width = w;
+    sd.height = h;
+    sd.depth = 1;
+    sd.mip_levels = 1;
+    sd.format = RHI_FORMAT_R8G8B8A8_UNORM;
+    sd.samples = 1;
+    sd.usage = RHI_USAGE_DEFAULT;
+    sd.bind = RHI_BIND_RENDER_TARGET | RHI_BIND_SAMPLED;
+
+    memset(&dd, 0, sizeof dd);
+    dd.type = RHI_IMAGE_2D;
+    dd.width = w;
+    dd.height = h;
+    dd.depth = 1;
+    dd.mip_levels = 1;
+    dd.format = RHI_FORMAT_D24_UNORM_S8_UINT;
+    dd.samples = 1;
+    dd.usage = RHI_USAGE_DEFAULT;
+    dd.bind = RHI_BIND_DEPTH;
+
+    lv->img = rhi_image_create(&sd, NULL);
+    if (lv->img)
+        lv->rtv = rhi_view_create(lv->img, RHI_VIEW_RENDER_TARGET, NULL);
+    if (lv->rtv)
+        lv->srv = rhi_view_create(lv->img, RHI_VIEW_SAMPLED, NULL);
+    lv->depth = rhi_image_create(&dd, NULL);
+    if (lv->depth)
+        lv->dsv = rhi_view_create(lv->depth, RHI_VIEW_DEPTH, NULL);
+
+    if (!lv->srv || !lv->dsv) {
+        dyn_res_free_level(lv);
+        return 0;
+    }
+    return 1;
+}
+
+static void dyn_res_destroy(D3D8DeviceState *s)
+{
+    int i;
+
+    if (!g_dyn_res.enabled)
+        return;
+    if (g_dyn_res.level != 0) {
+        const DynResLevel *hi = &g_dyn_res.levels[0];
+        s->width = hi->w;
+        s->height = hi->h;
+        s->rhi_scene_image = hi->img;
+        s->rhi_default_rtv = hi->rtv;
+        s->rhi_scene_srv = hi->srv;
+        s->depth_image = hi->depth;
+        s->depth_view = hi->dsv;
+        if (g_auto_ds && g_dyn_res.hi_auto_dsv) {
+            g_auto_ds->width  = hi->w;
+            g_auto_ds->height = hi->h;
+            g_auto_ds->image  = hi->depth;
+            g_auto_ds->dsv    = g_dyn_res.hi_auto_dsv;
+        }
+    }
+    for (i = 1; i < g_dyn_res.count; i++)
+        dyn_res_free_level(&g_dyn_res.levels[i]);
+    memset(&g_dyn_res, 0, sizeof g_dyn_res);
+}
+
+static void dyn_res_init(D3D8DeviceState *state)
+{
+    UINT mid_w, mid_h, lo_w, lo_h;
+
+    if (!recomp_config_bool("RECOMP_DYN_RES", "dyn_res", 0))
+        return;
+    if (!state->present_width || !state->present_height ||
+        state->width <= state->present_width || !state->rhi_scene_image)
+        return;
+
+    memset(&g_dyn_res, 0, sizeof g_dyn_res);
+    g_dyn_res.levels[0].w     = state->width;
+    g_dyn_res.levels[0].h     = state->height;
+    g_dyn_res.levels[0].img   = state->rhi_scene_image;
+    g_dyn_res.levels[0].rtv   = state->rhi_default_rtv;
+    g_dyn_res.levels[0].srv   = state->rhi_scene_srv;
+    g_dyn_res.levels[0].depth = state->depth_image;
+    g_dyn_res.levels[0].dsv   = state->depth_view;
+    g_dyn_res.count = 1;
+
+    /* 3-tier ladder: e.g. 1920x1080 -> 1600x900 -> 1280x720, or 2x -> 1.5x -> 1x. */
+    if (state->width * 9u == state->height * 16u && state->height >= 900u) {
+        mid_w = ((state->width * 5u) / 6u) & ~1u;
+        mid_h = ((state->height * 5u) / 6u) & ~1u;
+        lo_w  = ((state->width * 2u) / 3u) & ~1u;
+        lo_h  = ((state->height * 2u) / 3u) & ~1u;
+        if (mid_w > lo_w && mid_h > lo_h &&
+            dyn_res_alloc_level(&g_dyn_res.levels[g_dyn_res.count], mid_w, mid_h))
+            g_dyn_res.count++;
+        if (lo_w >= state->present_width && lo_h >= state->present_height &&
+            dyn_res_alloc_level(&g_dyn_res.levels[g_dyn_res.count], lo_w, lo_h))
+            g_dyn_res.count++;
+    } else {
+        lo_w = state->present_width;
+        lo_h = state->present_height;
+        if (state->width >= state->present_width * 2u) {
+            mid_w = (state->present_width * 3u) / 2u;
+            mid_h = (state->present_height * 3u) / 2u;
+            if (dyn_res_alloc_level(&g_dyn_res.levels[g_dyn_res.count], mid_w, mid_h))
+                g_dyn_res.count++;
+        }
+        if (dyn_res_alloc_level(&g_dyn_res.levels[g_dyn_res.count], lo_w, lo_h))
+            g_dyn_res.count++;
+    }
+
+    if (g_dyn_res.count < 2) {
+        memset(&g_dyn_res, 0, sizeof g_dyn_res);
+        return;
+    }
+
+    QueryPerformanceFrequency(&g_dyn_res.qpf);
+    QueryPerformanceCounter(&g_dyn_res.frame_start);
+    g_dyn_res.enabled = TRUE;
+    if (g_dyn_res.count == 3)
+        fprintf(stderr, "D3D8 display: dynamic resolution armed (%ux%u -> %ux%u -> %ux%u)\n",
+                g_dyn_res.levels[0].w, g_dyn_res.levels[0].h,
+                g_dyn_res.levels[1].w, g_dyn_res.levels[1].h,
+                g_dyn_res.levels[2].w, g_dyn_res.levels[2].h);
+    else
+        fprintf(stderr, "D3D8 display: dynamic resolution armed (%ux%u -> %ux%u)\n",
+                g_dyn_res.levels[0].w, g_dyn_res.levels[0].h,
+                g_dyn_res.levels[1].w, g_dyn_res.levels[1].h);
+}
+
+static void dyn_res_step(double work_ms)
+{
+    int want;
+
+    if (!g_dyn_res.enabled)
+        return;
+    want = g_dyn_res.level;
+    if (work_ms > 16.2) {
+        g_dyn_res.fast_frames = 0;
+        if (g_dyn_res.level + 1 < g_dyn_res.count && ++g_dyn_res.slow_frames >= 4) {
+            want = g_dyn_res.level + 1;
+            g_dyn_res.hold_frames = 30;
+            g_dyn_res.slow_frames = 0;
+        }
+    } else {
+        g_dyn_res.slow_frames = 0;
+        if (g_dyn_res.level > 0) {
+            if (g_dyn_res.hold_frames > 0) {
+                g_dyn_res.hold_frames--;
+            } else if (work_ms < 12.5) {
+                if (++g_dyn_res.fast_frames >= 30) {
+                    want = g_dyn_res.level - 1;
+                    g_dyn_res.hold_frames = 20;
+                    g_dyn_res.fast_frames = 0;
+                }
+            } else {
+                g_dyn_res.fast_frames = 0;
+            }
+        }
+    }
+    dyn_res_apply(want);
+}
+
+void d3d8_note_rect_screencopy(void)
+{
+    g_rect_screencopy_seen = TRUE;
+}
 
 /* The widescreen 2D squeeze (see apply_host_viewport) as a horizontal
  * factor about an anchor, both in host pixels of the scene. FALSE when no
@@ -544,8 +790,6 @@ static BOOL three_d_vzoom(float *zoom_out, float *cy_out)
     *cy_out = (float)g_device_state.height * 0.5f;
     return TRUE;
 }
-
-static void apply_host_viewport(void);
 
 void xbox_D3D8SetVerticalZoom(float zoom)
 {
@@ -649,12 +893,23 @@ static void present_scene(void)
     {
         UINT shape_w, shape_h;
 
-        d3d8_display_output_shape(s->width, s->height, &shape_w, &shape_h);
+        d3d8_display_output_shape(s->present_width, s->present_height, &shape_w, &shape_h);
         fit = d3d8_display_fit(shape_w, shape_h, s->swap_width, s->swap_height);
     }
-    d3d8_display_resolve(s->rhi_scene_srv, s->width, s->height, rhi_swapchain_view(), fit);
-    d3d8_overlay_present(rhi_swapchain_view(), s->swap_width, s->swap_height, fit.x, fit.y, fit.h);
-    d3d8_touch_draw(rhi_swapchain_view(), s->swap_width, s->swap_height);
+    /* Upload any updated overlay glyph bitmap before binding the swap chain,
+     * then keep the swap chain bound across resolve + overlay + touch so
+     * tile-based GPUs (Adreno 650) execute all three in one GMEM pass. */
+    d3d8_overlay_prepare();
+    {
+        RhiView *scv = rhi_swapchain_view();
+        RhiOutputState saved;
+        rhi_output_save(&saved);
+        rhi_set_render_target(scv, NULL);
+        d3d8_display_resolve(s->rhi_scene_srv, s->width, s->height, scv, fit);
+        d3d8_overlay_present(scv, s->swap_width, s->swap_height, fit.x, fit.y, fit.h);
+        d3d8_touch_draw(scv, s->swap_width, s->swap_height);
+        rhi_output_restore(&saved);
+    }
     keep_presented();
 }
 
@@ -706,13 +961,21 @@ BOOL d3d8_GetScissor(RhiRect *out)
 {
     if (out) {
         float sx = rt_scale_x(), sy = rt_scale_y();
-        float left = g_scissor.left * sx, right = g_scissor.right * sx;
+        LONG gw = (LONG)d3d8_GetGuestWidth();
+        LONG gh = (LONG)d3d8_GetGuestHeight();
+        /* Xbox D3DDevice_SetScissors passes inclusive x2/y2 (e.g. 639,479 for
+         * a 640x480 target), whereas D3D11/Vulkan scissor right/bottom are
+         * exclusive. Expand full-edge inclusive bounds by 1 guest pixel so the
+         * rightmost column and bottom row are not clipped out. */
+        LONG gx2 = (g_scissor.right == gw - 1) ? gw : g_scissor.right;
+        LONG gy2 = (g_scissor.bottom == gh - 1) ? gh : g_scissor.bottom;
+        float left = g_scissor.left * sx, right = gx2 * sx;
         float k, cx;
 
         /* Stored as the title gave them, converted here, so the stored
          * rectangle stays comparable with anything else in guest pixels
          * and GetScissors keeps answering in the title's own units. */
-        float top = g_scissor.top * sy, bottom = g_scissor.bottom * sy;
+        float top = g_scissor.top * sy, bottom = gy2 * sy;
         float zoom, cy;
 
         if (two_d_squeeze(&k, &cx)) {
@@ -790,8 +1053,26 @@ static HRESULT create_device_and_swap_chain(
     state->present_height = dd.height;
     state->swap_width = dd.width;
     state->swap_height = dd.height;
-    d3d8_display_scene_size(state->present_width, state->present_height,
-                            &state->width, &state->height);
+    {
+        UINT disp_w = 0, disp_h = 0;
+        RhiView *scv = rhi_swapchain_view();
+        if (scv && rhi_view_image(scv)) {
+            RhiImageDesc scd;
+            uint32_t rot = rhi_swapchain_transform();
+            rhi_image_get_desc(rhi_view_image(scv), &scd);
+            disp_w = (rot == 90u || rot == 270u) ? scd.height : scd.width;
+            disp_h = (rot == 90u || rot == 270u) ? scd.width  : scd.height;
+        }
+        if (!disp_w || !disp_h)
+            window_size(state, &disp_w, &disp_h);
+        if (disp_w && disp_h) {
+            state->swap_width = disp_w;
+            state->swap_height = disp_h;
+        }
+        d3d8_display_scene_size_for_display(state->present_width, state->present_height,
+                                            disp_w, disp_h,
+                                            &state->width, &state->height);
+    }
 
     return S_OK;
 }
@@ -870,6 +1151,7 @@ static HRESULT create_render_targets(D3D8DeviceState *state)
 
     /* Bind default render targets */
     rhi_set_render_target(state->rhi_default_rtv, state->depth_view);
+    dyn_res_init(state);
 
     return S_OK;
 }
@@ -985,6 +1267,7 @@ static ULONG __stdcall dev_Release(IDirect3DDevice8 *self)
         if (g_cur_ds) { IDirect3DSurface8_Release(&g_cur_ds->iface); g_cur_ds = NULL; }
         if (g_auto_ds) { IDirect3DSurface8_Release(&g_auto_ds->iface); g_auto_ds = NULL; }
         interp_target_destroy();
+        dyn_res_destroy(s);
         rhi_view_destroy(s->depth_view); s->depth_view = NULL;
         rhi_image_destroy(s->depth_image); s->depth_image = NULL;
         rhi_view_destroy(s->rhi_scene_srv); s->rhi_scene_srv = NULL;
@@ -1076,8 +1359,24 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *self, const RECT *src, co
         DispatchMessageA(&msg);
     }
 
+    double work_ms = 0.0;
+    if (g_dyn_res.enabled && g_dyn_res.qpf.QuadPart > 0) {
+        LARGE_INTEGER now_qpc;
+        QueryPerformanceCounter(&now_qpc);
+        work_ms = (double)(now_qpc.QuadPart - g_dyn_res.frame_start.QuadPart) * 1000.0 /
+                  (double)g_dyn_res.qpf.QuadPart;
+    }
+    g_scene_cleared_this_frame = FALSE;
+    g_feedback.dirty = 1;
     present_resolve();
-    return (HRESULT)rhi_present(1);
+    {
+        HRESULT hr = (HRESULT)rhi_present(1);
+        d3d8_ScreenCopyNewFrame();
+        dyn_res_step(work_ms);
+        if (g_dyn_res.enabled)
+            QueryPerformanceCounter(&g_dyn_res.frame_start);
+        return hr;
+    }
 }
 
 static HRESULT __stdcall dev_GetBackBuffer(IDirect3DDevice8 *self, INT iBackBuffer, DWORD Type, IDirect3DSurface8 **ppSurface)
@@ -1162,6 +1461,11 @@ static HRESULT __stdcall dev_Clear(IDirect3DDevice8 *self, DWORD Count, const D3
     };
     (void)self;
     g_d3d_clear_count++;
+    if (Flags & D3DCLEAR_TARGET)
+        g_feedback.dirty = 1;
+
+    if ((Flags & D3DCLEAR_TARGET) && !g_cur_rt)
+        g_scene_cleared_this_frame = TRUE;
 
     /* Clear the currently bound targets. With no depth surface bound there
      * is no depth to clear (SetRenderTarget). */
@@ -1172,6 +1476,9 @@ static HRESULT __stdcall dev_Clear(IDirect3DDevice8 *self, DWORD Count, const D3
      * and whatever the viewport and the scissor say (d3d8_clear.c). A
      * rectangle that is the whole target, or none at all, is the native
      * clear below. */
+    uint32_t color_mask = (Flags & D3DCLEAR_TARGET)
+        ? ((Flags & 0xF0u) ? ((Flags >> 4) & 0xFu) : 0xFu)
+        : 0u;
     target_w = g_cur_rt ? (g_rt_host_w ? g_rt_host_w : g_cur_rt->width) : g_device_state.width;
     target_h = g_cur_rt ? (g_rt_host_h ? g_rt_host_h : g_cur_rt->height) : g_device_state.height;
     if (!clear_rects_to_host(Count, pRects, target_w, target_h, host_rects, &n_rects)) {
@@ -1196,7 +1503,7 @@ static HRESULT __stdcall dev_Clear(IDirect3DDevice8 *self, DWORD Count, const D3
         }
         if (n_rects &&
             d3d8_clear_rects(rtv, dsv, target_w, target_h, host_rects, n_rects,
-                             (Flags & D3DCLEAR_TARGET) != 0, (Flags & D3DCLEAR_ZBUFFER) != 0,
+                             color_mask, (Flags & D3DCLEAR_ZBUFFER) != 0,
                              (Flags & D3DCLEAR_STENCIL) != 0, clear_color, Z,
                              (uint8_t)Stencil) != 0) {
             static int said;
@@ -1205,6 +1512,15 @@ static HRESULT __stdcall dev_Clear(IDirect3DDevice8 *self, DWORD Count, const D3
                         "it is not applied\n");
         }
         return S_OK;
+    }
+
+    if (color_mask != 0 && color_mask != 0xFu && rtv) {
+        RhiRect full = { 0, 0, (int32_t)target_w, (int32_t)target_h };
+        if (d3d8_clear_rects(rtv, dsv, target_w, target_h, &full, 1,
+                             color_mask, (Flags & D3DCLEAR_ZBUFFER) != 0,
+                             (Flags & D3DCLEAR_STENCIL) != 0, clear_color, Z,
+                             (uint8_t)Stencil) == 0)
+            return S_OK;
     }
 
     if ((Flags & D3DCLEAR_TARGET) && rtv)
@@ -1247,7 +1563,11 @@ static HRESULT __stdcall dev_SetRenderState(IDirect3DDevice8 *self, D3DRENDERSTA
     (void)self;
     g_d3d_setrs_count++;
     if ((DWORD)State < MAX_RENDER_STATES) {
+        if (g_device_state.render_states[(DWORD)State] == Value)
+            return S_OK;
         g_device_state.render_states[(DWORD)State] = Value;
+        d3d8_states_mark_rs_dirty();
+        d3d8_combiners_mark_cb_dirty();
     }
     /* Mark combiner state dirty if any PS register combiner state changed */
     if ((DWORD)State >= D3DRS_PSFINALCOMBINERCONSTANT0 && (DWORD)State <= D3DRS_PSINPUTTEXTURE) {
@@ -1269,7 +1589,10 @@ static HRESULT __stdcall dev_SetTextureStageState(IDirect3DDevice8 *self, DWORD 
 {
     (void)self;
     if (Stage < MAX_TEXTURE_STAGES && (DWORD)Type < MAX_TSS_STATES) {
+        if (g_device_state.tss[Stage][(DWORD)Type] == Value)
+            return S_OK;
         g_device_state.tss[Stage][(DWORD)Type] = Value;
+        d3d8_states_mark_sampler_dirty(Stage);
     }
     return S_OK;
 }
@@ -1335,6 +1658,7 @@ static HRESULT __stdcall dev_SetTexture(IDirect3DDevice8 *self, DWORD Stage, IDi
     g_d3d_settexture_count++;
     if (Stage >= 4) return E_INVALIDARG;
     g_cur_textures[Stage] = pTexture;
+    d3d8_combiners_mark_cb_dirty();
 
     /* Bind SRV to pixel shader */
     if (pTexture) {
@@ -1436,6 +1760,20 @@ static uint32_t map_primitive_type(D3DPRIMITIVETYPE pt, UINT count, UINT *out_co
  * Returns malloc'd buffer (caller must free) or NULL if no conversion needed.
  * ================================================================ */
 
+static BYTE *g_conv_buf = NULL;
+static UINT  g_conv_cap = 0;
+
+static BYTE *conv_buf_get(UINT bytes)
+{
+    if (bytes > g_conv_cap) {
+        BYTE *nb = (BYTE *)realloc(g_conv_buf, bytes);
+        if (!nb) return NULL;
+        g_conv_buf = nb;
+        g_conv_cap = bytes;
+    }
+    return g_conv_buf;
+}
+
 static void *convert_fan_or_quad(D3DPRIMITIVETYPE pt, const void *src,
                                   UINT prim_count, UINT stride,
                                   UINT *out_vertex_count)
@@ -1447,7 +1785,7 @@ static void *convert_fan_or_quad(D3DPRIMITIVETYPE pt, const void *src,
     if (pt == D3DPT_TRIANGLEFAN) {
         /* Fan: vertex 0 is the hub, each triangle is (0, i+1, i+2) */
         UINT tri_verts = prim_count * 3;
-        dst = (BYTE *)malloc(tri_verts * stride);
+        dst = conv_buf_get(tri_verts * stride);
         if (!dst) return NULL;
 
         for (i = 0; i < prim_count; i++) {
@@ -1462,7 +1800,7 @@ static void *convert_fan_or_quad(D3DPRIMITIVETYPE pt, const void *src,
     if (pt == D3DPT_QUADLIST) {
         /* Quad list: each quad (v0,v1,v2,v3) → 2 triangles (v0,v1,v2), (v0,v2,v3) */
         UINT tri_verts = prim_count * 6;
-        dst = (BYTE *)malloc(tri_verts * stride);
+        dst = conv_buf_get(tri_verts * stride);
         if (!dst) return NULL;
 
         for (i = 0; i < prim_count; i++) {
@@ -1641,12 +1979,7 @@ static void stage0_probe(void)
  * scratch image of the same size and format and bind that for this draw.
  * A target that is a level other than 0, or a format the copy refuses, is
  * left as it was. */
-static struct {
-    RhiImage     *img;
-    RhiView      *srv;
-    RhiImageDesc  desc;
-} g_feedback;
-static unsigned long g_feedback_copies;
+/* Feedback scratch image (declared above). */
 
 static int feedback_scratch(RhiImage *target)
 {
@@ -1686,33 +2019,71 @@ static int feedback_scratch(RhiImage *target)
     return 1;
 }
 
+static int feedback_stage_sampled(DWORD stage)
+{
+    if (d3d8_combiners_active())
+        return (d3d8_combiners_stage_mask() & (1u << stage)) != 0;
+    for (DWORD i = 0; i <= stage; i++) {
+        if (g_device_state.tss[i][D3DTSS_COLOROP] == D3DTOP_DISABLE)
+            return 0;
+    }
+    return 1;
+}
+
 /* Bind the copy on every stage that holds the current target. Returns the
  * stages it bound, for feedback_end. */
 static DWORD feedback_begin(void)
 {
+    static int coalesce = -1;
     RhiImage *target = g_cur_rt ? g_cur_rt->image : NULL;
     DWORD stage, mask = 0;
+
+    if (coalesce < 0) {
+        const char *v = getenv("RECOMP_FEEDBACK_COALESCE");
+#if defined(__ANDROID__)
+        coalesce = (v && v[0] == '0') ? 0 : 1;
+#else
+        coalesce = (v && v[0] == '1') ? 1 : 0;
+#endif
+    }
 
     if (!target || g_cur_rt->subresource != 0)
         return 0;
     for (stage = 0; stage < MAX_TEXTURE_STAGES; stage++) {
         if (!g_cur_textures[stage] || d3d8_base_resource(g_cur_textures[stage]) != target)
             continue;
+        if (!feedback_stage_sampled(stage))
+            continue;
         if (!mask) {
-            if (!feedback_scratch(target) || rhi_image_copy(g_feedback.img, target) != 0) {
+            int need_copy = !coalesce || g_feedback.dirty ||
+                            g_feedback.src_target != target || !g_feedback.img;
+            if (!feedback_scratch(target)) {
                 static int said;
                 if (!said++)
                     fprintf(stderr, "D3D8: a draw samples its own render target and the "
                             "target could not be copied; that stage reads black\n");
                 return 0;
             }
-            if (!g_feedback_copies++)
-                fprintf(stderr, "D3D8: a draw samples its own render target (stage %lu); "
-                        "it reads a copy taken just before the draw\n", (unsigned long)stage);
+            if (need_copy) {
+                if (rhi_image_copy(g_feedback.img, target) != 0) {
+                    static int said;
+                    if (!said++)
+                        fprintf(stderr, "D3D8: a draw samples its own render target and the "
+                                "target could not be copied; that stage reads black\n");
+                    return 0;
+                }
+                g_feedback.src_target = target;
+                g_feedback.dirty = 0;
+                if (!g_feedback_copies++)
+                    fprintf(stderr, "D3D8: a draw samples its own render target (stage %lu); "
+                            "it reads a copy taken just before the draw\n", (unsigned long)stage);
+            }
         }
         rhi_set_textures(stage, 1, &g_feedback.srv);
         mask |= 1u << stage;
     }
+    if (!mask && target == g_feedback.src_target)
+        g_feedback.dirty = 1;
     return mask;
 }
 
@@ -1802,6 +2173,29 @@ UINT d3d8_up_indices_read(D3DPRIMITIVETYPE type, UINT prims)
     return n;
 }
 
+static int g_stage_prof = -1;
+static long long g_prof_conv, g_prof_sh, g_prof_2d, g_prof_st, g_prof_draw;
+static unsigned long g_prof_draws;
+
+void d3d8_StageProfileReport(unsigned long frames)
+{
+    LARGE_INTEGER qpf;
+    double ms;
+    if (g_stage_prof <= 0 || !frames) {
+        g_prof_conv = g_prof_sh = g_prof_2d = g_prof_st = g_prof_draw = 0;
+        g_prof_draws = 0;
+        return;
+    }
+    QueryPerformanceFrequency(&qpf);
+    ms = 1000.0 / (double)qpf.QuadPart / (double)frames;
+    fprintf(stderr, "[D3D8-PROF] %lu draws/f: conv %.2f ms, shaders %.2f ms, place2d %.2f ms, states %.2f ms, rhi_draw %.2f ms\n",
+            g_prof_draws / frames,
+            (double)g_prof_conv * ms, (double)g_prof_sh * ms,
+            (double)g_prof_2d * ms, (double)g_prof_st * ms, (double)g_prof_draw * ms);
+    g_prof_conv = g_prof_sh = g_prof_2d = g_prof_st = g_prof_draw = 0;
+    g_prof_draws = 0;
+}
+
 static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void *pVertexData, UINT VertexStreamZeroStride)
 {
     (void)self;
@@ -1810,9 +2204,15 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
     UINT vertex_count, vb_size, ring_offset;
     const void *draw_data = pVertexData;
     void *converted = NULL;
+    LARGE_INTEGER pt0, pt1, pt2, pt3, pt4, pt5;
+    if (g_stage_prof < 0) {
+        const char *v = getenv("RECOMP_STAGE_PROFILE");
+        g_stage_prof = (v && v[0] == '1') ? 1 : 0;
+    }
 
     if (!pVertexData || !VertexStreamZeroStride) return E_INVALIDARG;
 
+    if (g_stage_prof) QueryPerformanceCounter(&pt0);
     topology = map_primitive_type(PrimitiveType, PrimitiveCount, &vertex_count);
     if (vertex_count == 0) return E_INVALIDARG;
 
@@ -1831,22 +2231,25 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
 
     /* Upload to ring buffer */
     ring_offset = up_ring_upload(&g_up_vertex_ring, draw_data, vb_size);
-    if (converted) free(converted);
 
     if (ring_offset == (UINT)-1) return E_OUTOFMEMORY;
 
     /* Bind ring buffer at the right offset */
     rhi_set_vertex_buffer(0, g_up_vertex_ring.buffer, VertexStreamZeroStride, ring_offset);
+    if (g_stage_prof) QueryPerformanceCounter(&pt1);
 
     /* Vertex shader: try programmable VS first, fall back to FVF fixed-function */
     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+    if (g_stage_prof) QueryPerformanceCounter(&pt2);
 
     /* Where a screen-space draw goes in widescreen: squeezed to 4:3 with
      * the HUD, or spanning the picture like a backdrop or a fade. After
      * prepare_draw, which is what decides whether this is a screen-space
      * draw at all. */
     d3d8_place_2d_draw(pVertexData, VertexStreamZeroStride, vertex_count);
+    if (g_stage_prof) QueryPerformanceCounter(&pt3);
     d3d8_states_apply();
+    if (g_stage_prof) QueryPerformanceCounter(&pt4);
 
     rhi_set_topology(topology);
     stage0_probe();
@@ -1854,6 +2257,15 @@ static HRESULT __stdcall dev_DrawPrimitiveUP(IDirect3DDevice8 *self, D3DPRIMITIV
         DWORD fb = feedback_begin();
         rhi_draw(vertex_count, 0);
         feedback_end(fb);
+    }
+    if (g_stage_prof) {
+        QueryPerformanceCounter(&pt5);
+        g_prof_conv += pt1.QuadPart - pt0.QuadPart;
+        g_prof_sh   += pt2.QuadPart - pt1.QuadPart;
+        g_prof_2d   += pt3.QuadPart - pt2.QuadPart;
+        g_prof_st   += pt4.QuadPart - pt3.QuadPart;
+        g_prof_draw += pt5.QuadPart - pt4.QuadPart;
+        g_prof_draws++;
     }
 
     /* Restore previous VB binding if any */
@@ -1872,9 +2284,15 @@ static HRESULT __stdcall dev_DrawIndexedPrimitiveUP(IDirect3DDevice8 *self, D3DP
     UINT index_count, vb_size, ib_size;
     UINT vb_offset, ib_offset;
     UINT idx_bytes;
+    LARGE_INTEGER pt0, pt1, pt2, pt3, pt4, pt5;
+    if (g_stage_prof < 0) {
+        const char *v = getenv("RECOMP_STAGE_PROFILE");
+        g_stage_prof = (v && v[0] == '1') ? 1 : 0;
+    }
 
     if (!pVertexData || !pIndexData || !VertexStreamZeroStride) return E_INVALIDARG;
 
+    if (g_stage_prof) QueryPerformanceCounter(&pt0);
     topology = map_primitive_type(PrimitiveType, PrimitiveCount, &index_count);
     if (index_count == 0) return E_INVALIDARG;
 
@@ -1894,15 +2312,19 @@ static HRESULT __stdcall dev_DrawIndexedPrimitiveUP(IDirect3DDevice8 *self, D3DP
     rhi_set_vertex_buffer(0, g_up_vertex_ring.buffer, VertexStreamZeroStride, vb_offset);
     rhi_set_index_buffer(g_up_index_ring.buffer, idx_bytes * 8, ib_offset);
 
+    if (g_stage_prof) QueryPerformanceCounter(&pt1);
     /* Vertex shader: try programmable VS first, fall back to FVF fixed-function */
     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+    if (g_stage_prof) QueryPerformanceCounter(&pt2);
 
     /* Where a screen-space draw goes in widescreen: squeezed to 4:3 with
      * the HUD, or spanning the picture like a backdrop or a fade. After
      * prepare_draw, which is what decides whether this is a screen-space
      * draw at all. */
     d3d8_place_2d_draw(pVertexData, VertexStreamZeroStride, NumVertices);
+    if (g_stage_prof) QueryPerformanceCounter(&pt3);
     d3d8_states_apply();
+    if (g_stage_prof) QueryPerformanceCounter(&pt4);
 
     rhi_set_topology(topology);
     stage0_probe();
@@ -1910,6 +2332,15 @@ static HRESULT __stdcall dev_DrawIndexedPrimitiveUP(IDirect3DDevice8 *self, D3DP
         DWORD fb = feedback_begin();
         rhi_draw_indexed(index_count, 0, 0);
         feedback_end(fb);
+    }
+    if (g_stage_prof) {
+        QueryPerformanceCounter(&pt5);
+        g_prof_conv += pt1.QuadPart - pt0.QuadPart;
+        g_prof_sh   += pt2.QuadPart - pt1.QuadPart;
+        g_prof_2d   += pt3.QuadPart - pt2.QuadPart;
+        g_prof_st   += pt4.QuadPart - pt3.QuadPart;
+        g_prof_draw += pt5.QuadPart - pt4.QuadPart;
+        g_prof_draws++;
     }
 
     /* Restore previous bindings */
@@ -2155,6 +2586,17 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
         rt_w = g_device_state.width;
         rt_h = g_device_state.height;
     }
+    if (g_dyn_res.enabled && g_dyn_res.level > 0 && ds &&
+        (ds->width != rt_w || ds->height != rt_h) &&
+        ((rt && rt_w == g_dyn_res.levels[0].w && rt_h == g_dyn_res.levels[0].h && ds == g_auto_ds) ||
+         (!rt && ds->width == g_dyn_res.levels[0].w && ds->height == g_dyn_res.levels[0].h))) {
+        dyn_res_apply(0);
+        g_dyn_res.hold_frames = 30;
+        if (!rt) {
+            rt_w = g_device_state.width;
+            rt_h = g_device_state.height;
+        }
+    }
     /* D3D11 ignores a binding whose depth is not the target's size, which
      * would leave draws going to the previous target. */
     if (ds && (ds->width != rt_w || ds->height != rt_h)) {
@@ -2170,6 +2612,7 @@ static HRESULT __stdcall dev_SetRenderTarget(IDirect3DDevice8 *self, IDirect3DSu
     g_cur_ds = ds;
     g_rt_host_w = rt ? rt_w : 0;
     g_rt_host_h = rt ? rt_h : 0;
+    g_feedback.dirty = 1;
 
     rtv = rt ? rt->rtv : g_device_state.rhi_default_rtv;
     dsv = ds ? ds->dsv : NULL;
@@ -2290,7 +2733,7 @@ static void apply_host_viewport(void)
  * frame is a run of 3D draws and then a run of 2D ones. */
 static void set_squeeze(BOOL on)
 {
-    if (!d3d8_display_wide_now())
+    if (!d3d8_display_wide_now() || recomp_widescreen_title_own_2d())
         on = FALSE;
     if (g_2d_squeeze == (on ? TRUE : FALSE))
         return;
@@ -2306,7 +2749,8 @@ void d3d8_SetTwoDSqueeze(BOOL on)
     /* The vertical zoom is for 3D draws only, so the viewport changes with
      * the kind of draw even where the squeeze does not. */
     if (was != g_2d_screen_space && g_3d_vzoom != 1.0f) {
-        g_2d_squeeze = (on && d3d8_display_wide_now()) ? TRUE : FALSE;
+        g_2d_squeeze = (on && d3d8_display_wide_now() &&
+                        !recomp_widescreen_title_own_2d()) ? TRUE : FALSE;
         apply_host_viewport();
         return;
     }
@@ -2677,20 +3121,21 @@ void xbox_D3D8SetTwoDPlacement(int placement, uint32_t tag)
 }
 
 /* SIDE: the edge this draw is nearer, from where it sits in the title's
- * own pixels (clipped by the scissor). Thirds rather than halves, so that
- * a piece spanning the middle -- a message, a centred counter -- stays in
- * the middle. */
+ * own pixels (clipped by the scissor). Pure 2D menu screens stay centred so
+ * rows inside a centred menu box never split toward the 16:9 edges, and
+ * outer-quarter thresholds keep centred boxes aligned even over 3D scenes. */
 static int two_d_side_anchor(const void *vertices, UINT stride, UINT count)
 {
     UINT guest_w = d3d8_GetGuestWidth();
     float lo, hi, mid;
 
-    if (!guest_w || !draw_extent(vertices, stride, count, &lo, &hi))
+    if (!guest_w || !d3d8_display_had_3d() ||
+        !draw_extent(vertices, stride, count, &lo, &hi))
         return XBOX_D3D8_2D_CENTRE;
     mid = (lo + hi) * 0.5f;
-    if (mid < (float)guest_w / 3.0f)
+    if (mid < (float)guest_w * 0.16f)
         return XBOX_D3D8_2D_LEFT;
-    if (mid > (float)guest_w * 2.0f / 3.0f)
+    if (mid > (float)guest_w * 0.84f)
         return XBOX_D3D8_2D_RIGHT;
     return XBOX_D3D8_2D_CENTRE;
 }
@@ -2737,7 +3182,12 @@ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
         two_d_tag_note(vertices, stride, count);
     if (!g_2d_squeeze)
         return;
-    switch (g_2d_placement) {
+    if (g_rect_screencopy_seen && !g_scene_cleared_this_frame) {
+        set_squeeze(FALSE);
+        return;
+    }
+    switch (g_2d_placement == XBOX_D3D8_2D_AUTO && d3d8_display_policy()->side_2d
+            ? XBOX_D3D8_2D_SIDE : g_2d_placement) {
     case XBOX_D3D8_2D_STRETCH:
         set_squeeze(FALSE);
         break;
@@ -2746,7 +3196,13 @@ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
     case XBOX_D3D8_2D_RIGHT:
         break;
     case XBOX_D3D8_2D_SIDE: {
-        int anchor = two_d_side_anchor(vertices, stride, count);
+        int anchor;
+
+        if (d3d8_draw_escapes_squeeze(vertices, stride, count)) {
+            set_squeeze(FALSE);
+            break;
+        }
+        anchor = two_d_side_anchor(vertices, stride, count);
 
         if (anchor != g_2d_anchor) {
             g_2d_anchor = anchor;
@@ -2947,8 +3403,24 @@ static HRESULT __stdcall dev_Swap(IDirect3DDevice8 *self, DWORD Flags)
         DispatchMessageA(&msg);
     }
 
+    double work_ms = 0.0;
+    if (g_dyn_res.enabled && g_dyn_res.qpf.QuadPart > 0) {
+        LARGE_INTEGER now_qpc;
+        QueryPerformanceCounter(&now_qpc);
+        work_ms = (double)(now_qpc.QuadPart - g_dyn_res.frame_start.QuadPart) * 1000.0 /
+                  (double)g_dyn_res.qpf.QuadPart;
+    }
+    g_scene_cleared_this_frame = FALSE;
+    g_feedback.dirty = 1;
     present_resolve();
-    return (HRESULT)rhi_present(g_present_interval);
+    {
+        HRESULT hr = (HRESULT)rhi_present(g_present_interval);
+        d3d8_ScreenCopyNewFrame();
+        dyn_res_step(work_ms);
+        if (g_dyn_res.enabled)
+            QueryPerformanceCounter(&g_dyn_res.frame_start);
+        return hr;
+    }
 }
 
 /* ================================================================
@@ -2999,8 +3471,10 @@ BOOL xbox_D3D8InterpBegin(void)
 
     if (g_interp_on || !rhi_device_ready() || !s->rhi_scene_image)
         return FALSE;
-    if (g_interp_image && (g_interp_w != s->width || g_interp_h != s->height))
+    if (g_interp_image && (g_interp_w != s->width || g_interp_h != s->height)) {
         interp_target_destroy();
+        dyn_res_destroy(s);
+    }
     if (!g_interp_image) {
         RhiImageDesc sd;
 
@@ -3021,6 +3495,7 @@ BOOL xbox_D3D8InterpBegin(void)
             g_interp_srv = rhi_view_create(g_interp_image, RHI_VIEW_SAMPLED, NULL);
         if (!g_interp_srv) {
             interp_target_destroy();
+            dyn_res_destroy(s);
             return FALSE;
         }
         g_interp_w = s->width;

@@ -57,9 +57,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] = (st.buttons & RECOMP_PAD_X) ? 255 : 0;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] = (st.buttons & RECOMP_PAD_Y) ? 255 : 0;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
-        (st.buttons & RECOMP_PAD_LEFT_SHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
         (st.buttons & RECOMP_PAD_RIGHT_SHOULDER) ? 255 : 0;
+    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
+        (st.buttons & RECOMP_PAD_LEFT_SHOULDER) ? 255 : 0;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] = st.left_trigger;
     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] = st.right_trigger;
     pState->Gamepad.sThumbLX = st.lx;

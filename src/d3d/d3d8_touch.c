@@ -14,7 +14,8 @@
 #define MAX_SHAPES 16
 
 typedef struct {
-    float head[4];                  /* count, opacity, -, - */
+    float head[4];                  /* count, opacity, rot_deg, - */
+    float xform[4];                 /* log_w, log_h, -, - */
     float shape[MAX_SHAPES][3][4];  /* (x, y, r, kind), (w, h, kx, ky), (r, g, b, pressed) */
 } TouchConstants;
 
@@ -24,13 +25,20 @@ typedef struct {
 static const char kShaderSource[] =
     "cbuffer Touch : register(b7) {\n"
     "    float4 head;\n"
+    "    float4 xform;\n"
     "    float4 shp[48];\n"
     "};\n"
-    "struct VSOut { float4 pos : SV_Position; };\n"
+    "struct VSOut { float4 pos : SV_Position; float2 lp : TEXCOORD0; };\n"
     "VSOut vs_main(uint id : SV_VertexID) {\n"
-    "    float2 c = float2((id << 1) & 2, id & 2);\n"
+    "    float2 c = float2(id & 1, id >> 1);\n"
+    "    float2 lp = float2(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0);\n"
+    "    float2 rp = lp;\n"
+    "    if (head.z > 45.0 && head.z < 135.0)       rp = float2( lp.y, -lp.x);\n"
+    "    else if (head.z > 135.0 && head.z < 225.0) rp = float2(-lp.x, -lp.y);\n"
+    "    else if (head.z > 225.0)                   rp = float2(-lp.y,  lp.x);\n"
     "    VSOut o;\n"
-    "    o.pos = float4(c * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+    "    o.pos = float4(rp, 0, 1);\n"
+    "    o.lp  = c * xform.xy;\n"
     "    return o;\n"
     "}\n"
     "float sd_box(float2 p, float2 b, float r) {\n"
@@ -47,7 +55,7 @@ static const char kShaderSource[] =
     "    for (int k = 0; k < 16; k++) {\n"
     "        if (k >= n) break;\n"
     "        float4 a = shp[k * 3], b = shp[k * 3 + 1], c = shp[k * 3 + 2];\n"
-    "        float2 p = i.pos.xy - a.xy;\n"
+    "        float2 p = i.lp - a.xy;\n"
     "        float r = a.z;\n"
     "        int kind = (int)a.w;\n"
     "        uint pressed = (uint)c.w;\n"
@@ -190,9 +198,13 @@ void d3d8_touch_draw(RhiView *out, unsigned w, unsigned h)
     if (n <= 0 || opacity <= 0.0f || !touch_create())
         return;
 
+    uint32_t rot = rhi_swapchain_transform();
     memset(&c, 0, sizeof c);
     c.head[0] = (float)n;
     c.head[1] = opacity;
+    c.head[2] = (float)rot;
+    c.xform[0] = (float)w;
+    c.xform[1] = (float)h;
     for (i = 0; i < n; i++) {
         const TouchShape *s = &shapes[i];
         c.shape[i][0][0] = s->x;
@@ -216,14 +228,14 @@ void d3d8_touch_draw(RhiView *out, unsigned w, unsigned h)
     rhi_buffer_unmap(g.cb);
 
     vp.x = vp.y = 0.0f;
-    vp.width = (float)w;
-    vp.height = (float)h;
+    vp.width = (rot == 90u || rot == 270u) ? (float)h : (float)w;
+    vp.height = (rot == 90u || rot == 270u) ? (float)w : (float)h;
     vp.min_depth = 0.0f;
     vp.max_depth = 1.0f;
     rhi_set_render_target(out, NULL);
     rhi_set_viewports(1, &vp);
     rhi_set_vertex_layout(NULL);
-    rhi_set_topology(RHI_TOPOLOGY_TRIANGLES);
+    rhi_set_topology(RHI_TOPOLOGY_TRIANGLE_STRIP);
     rhi_set_shader(RHI_STAGE_VERTEX, g.vs);
     rhi_set_shader(RHI_STAGE_PIXEL, g.ps);
     rhi_set_uniform_buffers(RHI_STAGE_VERTEX, 7, 1, &g.cb);
@@ -231,7 +243,7 @@ void d3d8_touch_draw(RhiView *out, unsigned w, unsigned h)
     rhi_set_blend_state(g.blend, blend_factor, 0xFFFFFFFF);
     rhi_set_depth_state(g.depth, 0);
     rhi_set_raster_state(g.raster);
-    rhi_draw(3, 0);
+    rhi_draw(4, 0);
 
 restore:
     rhi_output_restore(&saved);

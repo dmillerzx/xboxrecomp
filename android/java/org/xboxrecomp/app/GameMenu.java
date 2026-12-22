@@ -49,6 +49,43 @@ final class GameMenu {
     private static final String[] TOUCH = { "auto", "on", "off" };
     private static final String[] TOUCH_NAMES = { "Automatic", "On", "Off" };
 
+    private static final String[] PORTS = { "0", "1", "2", "3" };
+    private static final String[] PORT_NAMES = { "Player 1", "Player 2", "Player 3", "Player 4" };
+    private static final String[] PROFILES = { "0", "1", "2", "3" };
+    private static final String[] PROFILE_NAMES = { "Profile 1", "Profile 2", "Profile 3", "Profile 4" };
+    private static final String[] PRESETS = { "classic", "duty_calls", "spartan", "tactical", "ps2_classic" };
+    private static final String[] PRESET_NAMES = { "Classic", "Duty Calls", "Spartan", "Tactical", "PS2 Classic" };
+    private static final String[] PRESET_NOTES = {
+        "Native Xbox: RT Fire, LT Aim, Y Reload, L3 Crouch, R3 Aim",
+        "LB\u2194L3 \u00B7 RB\u2194R3 (crouch/aim on bumpers)",
+        "RB\u2194Y (reload on RB) \u00B7 LB\u2194L3 (crouch on LB)",
+        "L3\u2194R3 (crouch on R3, aim/zoom on L3)",
+        "RT\u2194RB \u00B7 LT\u2194LB (R1/L1 fire & aim)"
+    };
+    private static final String[] INVERTS = { "default", "invert", "normal" };
+    private static final String[] INVERT_NAMES = { "Game Default", "Force Invert", "Force Normal" };
+    private static final String[] INVERT_NOTES = {
+        "Uses the game's own pitch setting",
+        "Always inverted (flips TSFP; keeps TS2)",
+        "Always non-inverted (un-inverts TS2)"
+    };
+    private static final String[] LAYOUTS = { "default", "southpaw", "legacy", "tsfp_radical" };
+    private static final String[] LAYOUT_NAMES = { "Default", "Southpaw", "Legacy", "TSFP Radical" };
+    private static final String[] LAYOUT_NOTES = {
+        "L: Move/Strafe \u00B7 R: Look/Turn",
+        "L: Look/Turn \u00B7 R: Move/Strafe",
+        "L: Move/Turn \u00B7 R: Look/Strafe (LX\u2194RX)",
+        "Legacy Southpaw: L: Look/Strafe \u00B7 R: Move/Turn"
+    };
+    private static final String[] RESPONSES = { "default", "tight", "smooth", "custom" };
+    private static final String[] RESPONSE_NAMES = { "Game Default", "Tight", "Smooth", "Custom" };
+    private static final String[] RESPONSE_NOTES = {
+        "RP5 default: 1600 dz / 1.05 curve",
+        "Snappy linear: 1000 dz / 1.00 curve",
+        "Fine center: 2800 dz / 1.50 curve",
+        "Uses live Deadzone & Curve sliders below"
+    };
+
     private final Activity activity;
     private final Host host;
     private final FrameLayout root;
@@ -82,7 +119,7 @@ final class GameMenu {
         int pad = dp(20);
         panel.setPadding(pad, pad, pad, pad);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-            Math.min(dp(420), (int)(activity.getResources().getDisplayMetrics().widthPixels * 0.42f)),
+            Math.min(dp(460), (int)(activity.getResources().getDisplayMetrics().widthPixels * 0.48f)),
             ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
         root.addView(panel, lp);
         activity.addContentView(root, new ViewGroup.LayoutParams(
@@ -148,7 +185,7 @@ final class GameMenu {
             boolean sideways = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
             if (focus instanceof SeekBar && sideways) {
                 SeekBar bar = (SeekBar)focus;
-                int step = Math.max(1, bar.getMax() / 18);
+                int step = bar.getMax() <= 50 ? 1 : Math.max(1, bar.getMax() / 18);
                 bar.setProgress(bar.getProgress() + (code == KeyEvent.KEYCODE_DPAD_RIGHT ? step : -step), true);
                 return true;
             }
@@ -190,10 +227,202 @@ final class GameMenu {
         panel.addView(title("Paused"));
         View resume = button("Resume", v -> close());
         panel.addView(resume);
+        panel.addView(button("Controls", v -> showControls()));
         panel.addView(button("Settings", v -> showSettings()));
         quitButton = button("Quit game", v -> showQuit());
         panel.addView(quitButton);
+        TextView hint = text("Menu hotkey: Back+Start \u00B7 L3+R3 \u00B7 Back", 12, MUTED, false);
+        hint.setPadding(dp(12), dp(20), dp(12), 0);
+        panel.addView(hint);
         resume.requestFocus();
+    }
+
+    private void showControls() {
+        inSubPage = true;
+        values = parse(host.settings());
+        panel.removeAllViews();
+        panel.addView(title("Controls"));
+        ScrollView scroll = new ScrollView(activity);
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        final boolean[] syncing = { false };
+
+        list.addView(section("Per-Player Profile"));
+        int portIdx = indexOf(PORTS, values.get("ctl_port"));
+        TextView portVal = valueText(PORT_NAMES[portIdx]);
+        View first = row("Player Port", "Assigns a profile slot to P1\u2013P4", portVal);
+        first.setOnClickListener(v -> {
+            int next = (indexOf(PORTS, values.get("ctl_port")) + 1) % PORTS.length;
+            host.set("ctl_port", PORTS[next]);
+            showControls();
+        });
+        list.addView(first);
+
+        int profIdx = indexOf(PROFILES, values.get("ctl_profile"));
+        TextView profVal = valueText(PROFILE_NAMES[profIdx]);
+        View profRow = row("Control Profile", "Active slot for " + PORT_NAMES[portIdx] + " (saved per game)", profVal);
+        profRow.setOnClickListener(v -> {
+            int next = (indexOf(PROFILES, values.get("ctl_profile")) + 1) % PROFILES.length;
+            host.set("ctl_profile", PROFILES[next]);
+            showControls();
+        });
+        list.addView(profRow);
+
+        list.addView(section("Buttons & Aim"));
+        dynamicChoiceRow(list, "Button Preset", "ctl_preset", PRESETS, PRESET_NAMES, PRESET_NOTES);
+        dynamicChoiceRow(list, "Invert Y-Axis", "ctl_invert_y", INVERTS, INVERT_NAMES, INVERT_NOTES);
+        toggleRow(list, "Flip Bumpers / Triggers", "Swaps LB\u2194LT and RB\u2194RT on any preset", "ctl_flip_bumpers");
+        dynamicChoiceRow(list, "Stick Layout", "ctl_stick_layout", LAYOUTS, LAYOUT_NAMES, LAYOUT_NOTES);
+
+        list.addView(section("Stick Feel (Live)"));
+        int respIdx = indexOf(RESPONSES, values.get("ctl_stick_response"));
+        final TextView respVal = valueText(RESPONSE_NAMES[respIdx]);
+        final TextView respNote = text(RESPONSE_NOTES[respIdx], 12, MUTED, false);
+
+        int dzNow = clampInt(parseInt(values.get("ctl_deadzone"), 1600), 500, 5000);
+        float curveNow = clampFloat(parseFloat(values.get("ctl_stick_curve"), 1.05f), 0.80f, 2.00f);
+
+        final TextView dzLabel = text(formatDeadzone(dzNow), 16, TEXT, false);
+        final SeekBar dzBar = new SeekBar(activity);
+        dzBar.setMax(45); // 500..5000 step 100
+        dzBar.setProgress(Math.round((dzNow - 500) / 100f));
+
+        final TextView curveLabel = text(formatCurve(curveNow), 16, TEXT, false);
+        final SeekBar curveBar = new SeekBar(activity);
+        curveBar.setMax(24); // 0.80..2.00 step 0.05
+        curveBar.setProgress(Math.round((curveNow - 0.80f) / 0.05f));
+
+        View respRow = rowWithNoteView("Stick Response", respNote, respVal);
+        respRow.setOnClickListener(v -> {
+            int next = (indexOf(RESPONSES, values.get("ctl_stick_response")) + 1) % RESPONSES.length;
+            values.put("ctl_stick_response", RESPONSES[next]);
+            respVal.setText(RESPONSE_NAMES[next]);
+            respNote.setText(RESPONSE_NOTES[next]);
+            host.set("ctl_stick_response", RESPONSES[next]);
+            if (next < 3) {
+                int targetDz = next == 1 ? 1000 : next == 2 ? 2800 : 1600;
+                float targetCurve = next == 1 ? 1.00f : next == 2 ? 1.50f : 1.05f;
+                syncing[0] = true;
+                dzBar.setProgress((targetDz - 500) / 100);
+                dzLabel.setText(formatDeadzone(targetDz));
+                curveBar.setProgress(Math.round((targetCurve - 0.80f) / 0.05f));
+                curveLabel.setText(formatCurve(targetCurve));
+                values.put("ctl_deadzone", String.valueOf(targetDz));
+                values.put("ctl_stick_curve", String.format(java.util.Locale.US, "%.2f", targetCurve));
+                syncing[0] = false;
+            }
+        });
+        list.addView(respRow);
+
+        dzBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (syncing[0]) return;
+                int dz = 500 + p * 100;
+                dzLabel.setText(formatDeadzone(dz));
+                values.put("ctl_deadzone", String.valueOf(dz));
+                values.put("ctl_stick_response", "custom");
+                respVal.setText(RESPONSE_NAMES[3]);
+                respNote.setText(RESPONSE_NOTES[3]);
+                host.set("ctl_deadzone", String.valueOf(dz));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        list.addView(wrapSlider(dzLabel, dzBar));
+
+        curveBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (syncing[0]) return;
+                float c = 0.80f + p * 0.05f;
+                String cs = String.format(java.util.Locale.US, "%.2f", c);
+                curveLabel.setText(formatCurve(c));
+                values.put("ctl_stick_curve", cs);
+                values.put("ctl_stick_response", "custom");
+                respVal.setText(RESPONSE_NAMES[3]);
+                respNote.setText(RESPONSE_NOTES[3]);
+                host.set("ctl_stick_curve", cs);
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        list.addView(wrapSlider(curveLabel, curveBar));
+
+        View resetBtn = button("Reset This Profile", v -> {
+            host.set("ctl_reset", "1");
+            showControls();
+        });
+        list.addView(resetBtn);
+
+        panel.addView(button("Back", v -> showMain()));
+        first.requestFocus();
+    }
+
+    private View dynamicChoiceRow(LinearLayout list, String name, final String key,
+                                  final String[] keys, final String[] names, final String[] notes) {
+        int cur = indexOf(keys, values.get(key));
+        final TextView value = valueText(names[cur]);
+        final TextView note = text(notes[cur], 12, MUTED, false);
+        View row = rowWithNoteView(name, note, value);
+        row.setOnClickListener(v -> {
+            int next = (indexOf(keys, values.get(key)) + 1) % keys.length;
+            values.put(key, keys[next]);
+            value.setText(names[next]);
+            note.setText(notes[next]);
+            host.set(key, keys[next]);
+        });
+        list.addView(row);
+        return row;
+    }
+
+    private View rowWithNoteView(String name, TextView noteView, TextView value) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setBackground(rowBackground());
+        LinearLayout words = new LinearLayout(activity);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.addView(text(name, 16, TEXT, false));
+        if (noteView != null) words.addView(noteView);
+        row.addView(words, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(value);
+        return row;
+    }
+
+    private LinearLayout wrapSlider(TextView label, SeekBar bar) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(8), dp(12), dp(8));
+        box.addView(label);
+        box.addView(bar);
+        return box;
+    }
+
+    private static String formatDeadzone(int dz) {
+        int pct = Math.round(dz * 100f / 32767f);
+        return "Deadzone  " + dz + " (" + pct + "%)";
+    }
+
+    private static String formatCurve(float c) {
+        return String.format(java.util.Locale.US, "Stick Curve  %.2f", c);
+    }
+
+    private static int parseInt(String s, int fallback) {
+        try { return s == null ? fallback : Integer.parseInt(s); } catch (NumberFormatException e) { return fallback; }
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return v < lo ? lo : v > hi ? hi : v;
+    }
+
+    private static float clampFloat(float v, float lo, float hi) {
+        return v < lo ? lo : v > hi ? hi : v;
     }
 
     /* Asked first, in a box over the middle of the screen: a quit loses
@@ -277,8 +506,8 @@ final class GameMenu {
         // Read when the game starts, so a change shows from the next start.
         toggleRow(list, "Widescreen (requires restart)", null, "widescreen");
         choiceRow(list, "Resolution (requires restart)", null,
-                  "resolution_scale", new String[] { "1", "2", "3", "4" },
-                  new String[] { "Native (1x)", "2x", "3x", "4x" });
+                  "resolution_scale", new String[] { "display", "1", "2", "3", "4" },
+                  new String[] { "Display (1080p)", "Native (1x)", "2x", "3x", "4x" });
 
         list.addView(section("Touch controls"));
         choiceRow(list, "Show", "Automatic: shown with no controller connected",

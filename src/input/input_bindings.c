@@ -28,15 +28,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  define ctl_stricmp _stricmp
 #else
+#  include <strings.h>
+#  include <sys/stat.h>
 #  include <time.h>
 #  include <SDL3/SDL.h>      /* the keyboard (sdl_key_down) */
+#  define ctl_stricmp strcasecmp
 #endif
 
 #define MAX_SOURCES 4
@@ -102,8 +107,8 @@ static const struct { const char *control, *pad, *key; } DEFAULTS[] = {
     { "b",            "pad:b",          "key:X"      },
     { "x",            "pad:x",          "key:A"      },
     { "y",            "pad:y",          "key:S"      },
-    { "black",        "pad:lshoulder",  "key:W"      },
-    { "white",        "pad:rshoulder",  "key:Q"      },
+    { "black",        "pad:rshoulder",  "key:W"      },
+    { "white",        "pad:lshoulder",  "key:Q"      },
     { "ltrigger",     "pad:lt",         "key:E"      },
     { "rtrigger",     "pad:rt",         "key:R"      },
     { "start",        "pad:start",      "key:RETURN" },
@@ -143,7 +148,7 @@ static const char *const PAD_BUTTONS[PB_COUNT] = {
 /* "mouse:" sources, in RECOMP_MOUSE_* order. x1 and x2 are the side buttons
  * (back and forward). */
 static const char *const MOUSE_BUTTONS[RECOMP_MOUSE_BUTTONS] = {
-    "left", "right", "middle", "x1", "x2"
+    "left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"
 };
 
 typedef struct {
@@ -680,6 +685,7 @@ static struct {
     int ready;
     int on;
     int sensitivity;        /* RECOMP_MOUSE_SENSITIVITY_MIN..MAX */
+    int raw;                /* 1 = 4ms unsmoothed mouse look, 0 = 12ms 2-tap smooth */
 } g_look;
 
 static void look_settings(void)
@@ -693,6 +699,7 @@ static void look_settings(void)
                           RECOMP_MOUSE_SENSITIVITY_DEFAULT);
     g_look.sensitivity = v < RECOMP_MOUSE_SENSITIVITY_MIN ? RECOMP_MOUSE_SENSITIVITY_MIN
                        : v > RECOMP_MOUSE_SENSITIVITY_MAX ? RECOMP_MOUSE_SENSITIVITY_MAX : v;
+    g_look.raw = recomp_config_bool("RECOMP_MOUSE_RAW", "mouse_raw", 1);
     g_look.ready = 1;
 }
 
@@ -902,6 +909,8 @@ static void key_cache_tick(void)
 
 static volatile long g_mouse_dx, g_mouse_dy;   /* not yet read */
 static volatile long g_mouse_held;             /* bit per RECOMP_MOUSE_* */
+static volatile unsigned long long g_wheel_until[2]; /* wheel_up / wheel_down pulse */
+static unsigned long long now_us(void);
 
 int recomp_mouse_look(void)
 {
@@ -929,9 +938,20 @@ void recomp_mouse_button(int button, int down)
         MOUSE_AND(&g_mouse_held, ~(1L << button));
 }
 
+void recomp_mouse_wheel(float dy)
+{
+    unsigned long long until = now_us() + 40000ull;
+    if (dy > 0.0f)
+        g_wheel_until[0] = until;
+    else if (dy < 0.0f)
+        g_wheel_until[1] = until;
+}
+
 void recomp_mouse_release(void)
 {
     MOUSE_AND(&g_mouse_held, 0);
+    g_wheel_until[0] = 0;
+    g_wheel_until[1] = 0;
     MOUSE_TAKE(&g_mouse_dx);
     MOUSE_TAKE(&g_mouse_dy);
 }
@@ -992,8 +1012,9 @@ static float look_shape(float speed)
 static void look_axes(float out[2])
 {
     unsigned long long now = now_us(), elapsed = now - g_look_at;
+    unsigned long long period = g_look.raw ? 4000ull : LOOK_PERIOD_US;
 
-    if (elapsed >= LOOK_PERIOD_US) {
+    if (elapsed >= period) {
         float moved[2], speed;
         int i;
 
@@ -1006,7 +1027,7 @@ static void look_axes(float out[2])
         moved[1] = -(float)MOUSE_TAKE(&g_mouse_dy) / LOOK_FIXED;     /* screen y grows down */
         for (i = 0; i < 2; i++) {
             speed = moved[i] * 1000000.0f / (float)elapsed;
-            g_look_out[i] = look_shape((speed + g_look_speed[i]) * 0.5f);
+            g_look_out[i] = look_shape(g_look.raw ? speed : (speed + g_look_speed[i]) * 0.5f);
             g_look_speed[i] = speed;
         }
         g_look_at = now;
@@ -1035,15 +1056,552 @@ static int axis_value(const RecompPadState *g, int axis)
     }
 }
 
+static int radial_deadzone_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("RECOMP_RADIAL_DEADZONE");
+        on = !(v && strcmp(v, "0") == 0);
+    }
+    return on;
+}
+
+/* ---- per-title, per-profile live control overrides --------------------- */
+
+#define RP5_DEFAULT_DEADZONE 1600
+#define RP5_DEFAULT_CURVE    1.05
+
+typedef struct {
+    int    preset;         /* 0=classic, 1=duty_calls, 2=spartan, 3=tactical, 4=ps2_classic */
+    int    invert_y;       /* 0=default, 1=force_invert, 2=force_normal */
+    int    flip_bumpers;   /* 0=off, 1=swap LB<->LT and RB<->RT */
+    int    stick_layout;   /* 0=default, 1=southpaw, 2=legacy, 3=tsfp_radical */
+    int    stick_response; /* 0=default, 1=tight, 2=smooth, 3=custom */
+    int    deadzone;       /* 500..5000 */
+    double stick_curve;    /* 0.80..2.00 */
+} RecompControlProfile;
+
+static RecompControlProfile g_ctl_profiles[RECOMP_CONTROL_PROFILES];
+static int                  g_ctl_active_port[PORTS]; /* profile slot [0..3] per player port [0..3] */
+static int                  g_ctl_edit_port;          /* player port currently selected in GameMenu */
+static int                  g_ctl_ready;
+static uint32_t             g_ctl_loaded_tid;
+
+static int clamp_port(int port)
+{
+    if (port < 0) return 0;
+    if (port >= PORTS) return PORTS - 1;
+    return port;
+}
+
+static int clamp_profile(int idx)
+{
+    if (idx < 0) return 0;
+    if (idx >= RECOMP_CONTROL_PROFILES) return RECOMP_CONTROL_PROFILES - 1;
+    return idx;
+}
+
+static RecompControlProfile *active_profile_for_port(unsigned port)
+{
+    int p = (port < PORTS) ? (int)port : 0;
+    return &g_ctl_profiles[clamp_profile(g_ctl_active_port[p])];
+}
+
+static const char *const CTL_PRESET_NAMES[]   = { "classic", "duty_calls", "spartan", "tactical", "ps2_classic" };
+static const char *const CTL_INVERT_NAMES[]   = { "default", "invert", "normal" };
+static const char *const CTL_LAYOUT_NAMES[]   = { "default", "southpaw", "legacy", "tsfp_radical" };
+static const char *const CTL_RESPONSE_NAMES[] = { "default", "tight", "smooth", "custom" };
+
+static void profile_set_defaults(RecompControlProfile *p)
+{
+    p->preset         = 0;
+    p->invert_y       = 0;
+    p->flip_bumpers   = 0;
+    p->stick_layout   = 0;
+    p->stick_response = 0;
+    p->deadzone       = RP5_DEFAULT_DEADZONE;
+    p->stick_curve    = RP5_DEFAULT_CURVE;
+}
+
+static int parse_preset_name(const char *v)
+{
+    if (!v || !*v) return 0;
+    if (strcmp(v, "duty_calls") == 0)  return 1;
+    if (strcmp(v, "spartan") == 0)     return 2;
+    if (strcmp(v, "tactical") == 0)    return 3;
+    if (strcmp(v, "ps2_classic") == 0) return 4;
+    return 0;
+}
+
+static int parse_invert_name(const char *v)
+{
+    if (!v || !*v) return 0;
+    if (strcmp(v, "invert") == 0 || strcmp(v, "1") == 0) return 1;
+    if (strcmp(v, "normal") == 0 || strcmp(v, "2") == 0) return 2;
+    return 0;
+}
+
+static int parse_layout_name(const char *v)
+{
+    if (!v || !*v) return 0;
+    if (strcmp(v, "southpaw") == 0)     return 1;
+    if (strcmp(v, "legacy") == 0)       return 2;
+    if (strcmp(v, "tsfp_radical") == 0) return 3;
+    return 0;
+}
+
+static int parse_response_name(const char *v)
+{
+    if (!v || !*v) return 0;
+    if (strcmp(v, "tight") == 0)  return 1;
+    if (strcmp(v, "smooth") == 0) return 2;
+    if (strcmp(v, "custom") == 0) return 3;
+    return 0;
+}
+
+static void apply_response_preset_values(RecompControlProfile *p)
+{
+    if (p->stick_response == 1) {
+        p->deadzone = 1000;
+        p->stick_curve = 1.00;
+    } else if (p->stick_response == 2) {
+        p->deadzone = 2800;
+        p->stick_curve = 1.50;
+    } else if (p->stick_response == 0) {
+        p->deadzone = RP5_DEFAULT_DEADZONE;
+        p->stick_curve = RP5_DEFAULT_CURVE;
+    }
+}
+
+static int clamp_deadzone(int dz)
+{
+    if (dz < 500)  return 500;
+    if (dz > 5000) return 5000;
+    return dz;
+}
+
+static double clamp_curve(double c)
+{
+    if (c < 0.80) return 0.80;
+    if (c > 2.00) return 2.00;
+    return c;
+}
+
+static int controls_conf_path(char *out, size_t n)
+{
+    char udir[512];
+    uint32_t tid = recomp_config_title_id();
+
+    if (!recomp_config_user_dir(udir, sizeof udir) || !udir[0])
+        return 0;
+    if (!tid)
+        return 0;
+#if defined(_WIN32)
+    snprintf(out, n, "%s\\titles\\%08X_controls.conf", udir, tid);
+#else
+    snprintf(out, n, "%s/titles/%08X_controls.conf", udir, tid);
+#endif
+    return 1;
+}
+
+static void controls_ensure_dir(void)
+{
+    char udir[512], tdir[600];
+    if (!recomp_config_user_dir(udir, sizeof udir) || !udir[0])
+        return;
+#if defined(_WIN32)
+    CreateDirectoryA(udir, NULL);
+    snprintf(tdir, sizeof tdir, "%s\\titles", udir);
+    CreateDirectoryA(tdir, NULL);
+#else
+    mkdir(udir, 0770);
+    snprintf(tdir, sizeof tdir, "%s/titles", udir);
+    mkdir(tdir, 0770);
+#endif
+}
+
+static void save_control_options(void)
+{
+    char path[768];
+    FILE *f;
+    int i;
+
+    if (!controls_conf_path(path, sizeof path))
+        return;
+    controls_ensure_dir();
+    f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "[INPUT] could not save %s\n", path);
+        return;
+    }
+    fprintf(f, "# Per-title control profiles (4 slots, per-player port P1-P4)\n");
+    for (i = 0; i < PORTS; i++)
+        fprintf(f, "active_profile[%d]=%d\n", i, clamp_profile(g_ctl_active_port[i]));
+    for (i = 0; i < RECOMP_CONTROL_PROFILES; i++) {
+        const RecompControlProfile *p = &g_ctl_profiles[i];
+        fprintf(f, "p%d.preset=%s\n", i, CTL_PRESET_NAMES[p->preset]);
+        fprintf(f, "p%d.invert_y=%s\n", i, CTL_INVERT_NAMES[p->invert_y]);
+        fprintf(f, "p%d.flip_bumpers=%d\n", i, p->flip_bumpers ? 1 : 0);
+        fprintf(f, "p%d.stick_layout=%s\n", i, CTL_LAYOUT_NAMES[p->stick_layout]);
+        fprintf(f, "p%d.stick_response=%s\n", i, CTL_RESPONSE_NAMES[p->stick_response]);
+        fprintf(f, "p%d.deadzone=%d\n", i, p->deadzone);
+        fprintf(f, "p%d.stick_curve=%.2f\n", i, p->stick_curve);
+    }
+    fclose(f);
+}
+
+static int read_controls_conf(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[256];
+
+    if (!f)
+        return 0;
+    while (fgets(line, sizeof line, f)) {
+        char *eq, *k = line, *v;
+        size_t len;
+
+        while (*k == ' ' || *k == '\t') k++;
+        if (*k == '#' || *k == '\r' || *k == '\n' || !*k)
+            continue;
+        eq = strchr(k, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        v = eq + 1;
+        len = strlen(v);
+        while (len > 0 && (v[len - 1] == '\r' || v[len - 1] == '\n' || v[len - 1] == ' '))
+            v[--len] = '\0';
+
+        if (strcmp(k, "active_profile") == 0) {
+            int idx = atoi(v);
+            if (idx >= 0 && idx < RECOMP_CONTROL_PROFILES)
+                g_ctl_active_port[0] = idx;
+        } else if (strncmp(k, "active_profile[", 15) == 0 &&
+                   k[15] >= '0' && k[15] < ('0' + PORTS) &&
+                   k[16] == ']' && k[17] == '\0') {
+            int p = k[15] - '0';
+            int idx = atoi(v);
+            if (idx >= 0 && idx < RECOMP_CONTROL_PROFILES)
+                g_ctl_active_port[p] = idx;
+        } else if (k[0] == 'p' && k[1] >= '0' && k[1] < ('0' + RECOMP_CONTROL_PROFILES) && k[2] == '.') {
+            RecompControlProfile *p = &g_ctl_profiles[k[1] - '0'];
+            const char *sub = k + 3;
+            if (strcmp(sub, "preset") == 0)             p->preset = parse_preset_name(v);
+            else if (strcmp(sub, "invert_y") == 0)      p->invert_y = parse_invert_name(v);
+            else if (strcmp(sub, "flip_bumpers") == 0)  p->flip_bumpers = atoi(v) ? 1 : 0;
+            else if (strcmp(sub, "stick_layout") == 0)  p->stick_layout = parse_layout_name(v);
+            else if (strcmp(sub, "stick_response") == 0)p->stick_response = parse_response_name(v);
+            else if (strcmp(sub, "deadzone") == 0)      p->deadzone = clamp_deadzone(atoi(v));
+            else if (strcmp(sub, "stick_curve") == 0)   p->stick_curve = clamp_curve(strtod(v, NULL));
+        }
+    }
+    fclose(f);
+    return 1;
+}
+
+static void load_control_options(void)
+{
+    uint32_t tid = recomp_config_title_id();
+    char path[768];
+    int i, loaded = 0;
+
+    if (g_ctl_ready && g_ctl_loaded_tid == tid)
+        return;
+
+    for (i = 0; i < RECOMP_CONTROL_PROFILES; i++)
+        profile_set_defaults(&g_ctl_profiles[i]);
+    for (i = 0; i < PORTS; i++)
+        g_ctl_active_port[i] = i % RECOMP_CONTROL_PROFILES;
+    g_ctl_edit_port = 0;
+
+    if (tid && controls_conf_path(path, sizeof path))
+        loaded = read_controls_conf(path);
+
+    if (!loaded) {
+        /* Fallback seed from env/config on first run without a per-title conf. */
+        RecompControlProfile *p0 = &g_ctl_profiles[0];
+        const char *v;
+        v = recomp_config_lookup("RECOMP_CONTROL_PRESET", "control_preset");
+        if (v && *v) p0->preset = parse_preset_name(v);
+        v = recomp_config_lookup("RECOMP_INVERT_Y", "invert_y");
+        if (v && *v) p0->invert_y = parse_invert_name(v);
+        p0->flip_bumpers = recomp_config_bool("RECOMP_FLIP_BUMPERS", "flip_bumpers", 0);
+        v = recomp_config_lookup("RECOMP_STICK_LAYOUT", "stick_layout");
+        if (v && *v) p0->stick_layout = parse_layout_name(v);
+        v = recomp_config_lookup("RECOMP_STICK_RESPONSE", "stick_response");
+        if (v && *v) {
+            p0->stick_response = parse_response_name(v);
+            apply_response_preset_values(p0);
+        }
+        v = recomp_config_lookup("RECOMP_STICK_CURVE", "stick_curve");
+        if (v && *v) {
+            double c = strtod(v, NULL);
+            if (c >= 0.80 && c <= 2.00) {
+                p0->stick_curve = c;
+                p0->stick_response = 3;
+            }
+        }
+    }
+
+    g_ctl_loaded_tid = tid;
+    g_ctl_ready = 1;
+    {
+        const RecompControlProfile *p = active_profile_for_port(0);
+        fprintf(stderr,
+                "[INPUT] controls (%08X, ports=[%d,%d,%d,%d]%s): p1.preset=%s invert_y=%s flip=%d layout=%s resp=%s dz=%d curve=%.2f\n",
+                tid,
+                g_ctl_active_port[0] + 1, g_ctl_active_port[1] + 1,
+                g_ctl_active_port[2] + 1, g_ctl_active_port[3] + 1,
+                loaded ? ", file" : ", defaults",
+                CTL_PRESET_NAMES[p->preset], CTL_INVERT_NAMES[p->invert_y],
+                p->flip_bumpers, CTL_LAYOUT_NAMES[p->stick_layout],
+                CTL_RESPONSE_NAMES[p->stick_response], p->deadzone, p->stick_curve);
+    }
+}
+
+void recomp_controls_format_settings(char *out, size_t n)
+{
+    int port, slot;
+    const RecompControlProfile *p;
+
+    load_control_options();
+    port = clamp_port(g_ctl_edit_port);
+    slot = clamp_profile(g_ctl_active_port[port]);
+    p = &g_ctl_profiles[slot];
+    snprintf(out, n,
+             "ctl_port=%d;ctl_profile=%d;ctl_preset=%s;ctl_invert_y=%s;ctl_flip_bumpers=%d;"
+             "ctl_stick_layout=%s;ctl_stick_response=%s;ctl_deadzone=%d;ctl_stick_curve=%.2f;"
+             "ctl_p0=%d;ctl_p1=%d;ctl_p2=%d;ctl_p3=%d",
+             port,
+             slot,
+             CTL_PRESET_NAMES[p->preset],
+             CTL_INVERT_NAMES[p->invert_y],
+             p->flip_bumpers ? 1 : 0,
+             CTL_LAYOUT_NAMES[p->stick_layout],
+             CTL_RESPONSE_NAMES[p->stick_response],
+             p->deadzone,
+             p->stick_curve,
+             clamp_profile(g_ctl_active_port[0]),
+             clamp_profile(g_ctl_active_port[1]),
+             clamp_profile(g_ctl_active_port[2]),
+             clamp_profile(g_ctl_active_port[3]));
+}
+
+int recomp_controls_set_option(const char *key, const char *value)
+{
+    RecompControlProfile *p;
+    int port;
+
+    if (!key || strncmp(key, "ctl_", 4) != 0)
+        return 0;
+    load_control_options();
+    port = clamp_port(g_ctl_edit_port);
+
+    if (strcmp(key, "ctl_port") == 0) {
+        g_ctl_edit_port = clamp_port(value ? atoi(value) : 0);
+        return 1;
+    }
+    if (strcmp(key, "ctl_profile") == 0) {
+        g_ctl_active_port[port] = clamp_profile(value ? atoi(value) : 0);
+        save_control_options();
+        return 1;
+    }
+
+    p = active_profile_for_port((unsigned)port);
+    if (strcmp(key, "ctl_preset") == 0) {
+        p->preset = parse_preset_name(value);
+    } else if (strcmp(key, "ctl_invert_y") == 0) {
+        p->invert_y = parse_invert_name(value);
+    } else if (strcmp(key, "ctl_flip_bumpers") == 0) {
+        p->flip_bumpers = (value && atoi(value) != 0) ? 1 : 0;
+    } else if (strcmp(key, "ctl_stick_layout") == 0) {
+        p->stick_layout = parse_layout_name(value);
+    } else if (strcmp(key, "ctl_stick_response") == 0) {
+        p->stick_response = parse_response_name(value);
+        apply_response_preset_values(p);
+    } else if (strcmp(key, "ctl_deadzone") == 0) {
+        p->deadzone = clamp_deadzone(value ? atoi(value) : RP5_DEFAULT_DEADZONE);
+        p->stick_response = 3; /* custom */
+    } else if (strcmp(key, "ctl_stick_curve") == 0) {
+        p->stick_curve = clamp_curve(value ? strtod(value, NULL) : RP5_DEFAULT_CURVE);
+        p->stick_response = 3; /* custom */
+    } else if (strcmp(key, "ctl_reset") == 0) {
+        profile_set_defaults(p);
+    } else {
+        return 0;
+    }
+
+    save_control_options();
+    return 1;
+}
+
+static void swap_analog(BYTE *a, BYTE *b)
+{
+    BYTE t = *a;
+    *a = *b;
+    *b = t;
+}
+
+static void swap_analog_digital(BYTE *analog, WORD *buttons, WORD mask)
+{
+    BYTE was_analog = *analog;
+    int was_digital = (*buttons & mask) != 0;
+    *analog = was_digital ? 255 : 0;
+    if (was_analog >= 64)
+        *buttons |= mask;
+    else
+        *buttons &= (WORD)~mask;
+}
+
+static void swap_digital_pair(WORD *buttons, WORD a, WORD b)
+{
+    int ha = (*buttons & a) != 0;
+    int hb = (*buttons & b) != 0;
+    if (ha) *buttons |= b; else *buttons &= (WORD)~b;
+    if (hb) *buttons |= a; else *buttons &= (WORD)~a;
+}
+
+static void apply_control_overrides(unsigned port, XBOX_GAMEPAD *out)
+{
+    const RecompControlProfile *p = active_profile_for_port(port);
+    uint32_t tid = recomp_config_title_id();
+    /* TS2 (0x4553000A) defaults to inverted pitch on a fresh Xbox profile;
+     * TSFP (0x45410066) defaults to non-inverted (modern twin-stick). */
+    int native_inverted = (tid == 0x4553000Au);
+    SHORT t;
+
+    /* 1. Gameplay button presets (menu A/B/Start/Back/D-Pad stay intact).
+     *    TS2 Xbox default:  RT=Fire, LT=Aim, RB/Black=Alt Fire, LB/White=Crouch,
+     *                       Y=Reload, L3=Crouch, R3=Aim Mode.
+     *    TSFP Xbox default: RT=Fire, LT=Aim, RB/Black=Melee, LB/White=Grenade,
+     *                       Y=Reload, L3=Crouch, R3=Aim/Zoom. */
+    switch (p->preset) {
+    case 1: /* duty_calls: bumpers <-> thumb clicks (LB<->L3 crouch, RB<->R3 aim) */
+        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_BLACK], &out->wButtons, XBOX_GAMEPAD_RIGHT_THUMB);
+        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_WHITE], &out->wButtons, XBOX_GAMEPAD_LEFT_THUMB);
+        break;
+    case 2: /* spartan: Halo-style RB <-> Y (reload on RB), LB <-> L3 (crouch on LB) */
+        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_WHITE], &out->wButtons, XBOX_GAMEPAD_LEFT_THUMB);
+        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_BLACK], &out->bAnalogButtons[XBOX_BUTTON_Y]);
+        break;
+    case 3: /* tactical: swap L3 <-> R3 (Crouch on R3, Aim/Zoom on L3) */
+        swap_digital_pair(&out->wButtons, XBOX_GAMEPAD_LEFT_THUMB, XBOX_GAMEPAD_RIGHT_THUMB);
+        break;
+    case 4: /* ps2_classic: R1/L1 fire/aim, R2/L2 Black/White (RT<->RB, LT<->LB) */
+        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_RTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_BLACK]);
+        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_LTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_WHITE]);
+        break;
+    default: /* classic */
+        break;
+    }
+
+    /* 2. Independent Flip Bumpers / Triggers toggle. */
+    if (p->flip_bumpers) {
+        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_RTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_BLACK]);
+        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_LTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_WHITE]);
+    }
+
+    /* 3. Independent Stick Layout toggle. */
+    switch (p->stick_layout) {
+    case 1: /* southpaw: swap entire sticks */
+        t = out->sThumbLX; out->sThumbLX = out->sThumbRX; out->sThumbRX = t;
+        t = out->sThumbLY; out->sThumbLY = out->sThumbRY; out->sThumbRY = t;
+        break;
+    case 2: /* legacy: swap horizontal axes (LX <-> RX) */
+        t = out->sThumbLX; out->sThumbLX = out->sThumbRX; out->sThumbRX = t;
+        break;
+    case 3: /* tsfp_radical / Legacy Southpaw: swap vertical axes (LY <-> RY) */
+        t = out->sThumbLY; out->sThumbLY = out->sThumbRY; out->sThumbRY = t;
+        break;
+    default:
+        break;
+    }
+
+    /* 4. Independent Invert Y-Axis toggle (title-aware Force Invert / Force Normal). */
+    if ((p->invert_y == 1 && !native_inverted) ||
+        (p->invert_y == 2 && native_inverted)) {
+        out->sThumbRY = (out->sThumbRY == -32768) ? 32767 : (SHORT)(-out->sThumbRY);
+    }
+}
+
+static double stick_curve_exponent(unsigned port)
+{
+    const RecompControlProfile *p;
+
+    load_control_options();
+    p = active_profile_for_port(port);
+    if (p->stick_response == 1) return 1.00;
+    if (p->stick_response == 2) return 1.50;
+    if (p->stick_response == 3) return clamp_curve(p->stick_curve);
+    return RP5_DEFAULT_CURVE;
+}
+
+static int effective_deadzone(unsigned port, int base_dz)
+{
+    const RecompControlProfile *p;
+    (void)base_dz;
+
+    load_control_options();
+    p = active_profile_for_port(port);
+    if (p->stick_response == 1) return 1000;
+    if (p->stick_response == 2) return 2800;
+    if (p->stick_response == 3) return clamp_deadzone(p->deadzone);
+    return RP5_DEFAULT_DEADZONE;
+}
+
+static int radial_axis_magnitude(unsigned port, const RecompPadState *pad, int axis, int sign, int deadzone)
+{
+    double ax, ay, comp, r, span, scaled, curve;
+    int mag;
+
+    if (axis == AXIS_LX || axis == AXIS_LY) {
+        ax = (double)pad->lx;
+        ay = (double)pad->ly;
+        comp = (axis == AXIS_LX) ? ax : ay;
+    } else {
+        ax = (double)pad->rx;
+        ay = (double)pad->ry;
+        comp = (axis == AXIS_RX) ? ax : ay;
+    }
+
+    comp *= (double)sign;
+    if (comp <= 0.0)
+        return 0;
+
+    r = sqrt(ax * ax + ay * ay);
+    if (r <= (double)deadzone)
+        return 0;
+
+    span = 32767.0 - (double)deadzone;
+    if (span <= 0.0)
+        return 255;
+
+    scaled = (r - (double)deadzone) / span;
+    if (scaled > 1.0)
+        scaled = 1.0;
+
+    curve = stick_curve_exponent(port);
+    if (curve != 1.0)
+        scaled = pow(scaled, curve);
+
+    mag = (int)((comp / r) * scaled * 255.0 + 0.5);
+    if (mag < 0) return 0;
+    if (mag > 255) return 255;
+    return mag;
+}
+
 /* Every source reads as a 0..255 magnitude, whatever it is: that is what
  * makes a trigger bindable to a key and a button bindable to a stick. */
-static int source_magnitude(const Source *s, KeyCache *kc,
+static int source_magnitude(unsigned port, const Source *s, KeyCache *kc,
                             const RecompPadState *pad, int have_pad, int deadzone)
 {
     switch (s->kind) {
     case SRC_KEY:
         return key_down(kc, s->arg) ? 255 : 0;
     case SRC_MOUSE:
+        if (s->arg == RECOMP_MOUSE_WHEEL_UP || s->arg == RECOMP_MOUSE_WHEEL_DOWN)
+            return now_us() < g_wheel_until[s->arg - RECOMP_MOUSE_WHEEL_UP] ? 255 : 0;
         return (g_mouse_held & (1L << s->arg)) ? 255 : 0;
     case SRC_PAD_BUTTON:
         if (!have_pad)
@@ -1064,6 +1622,8 @@ static int source_magnitude(const Source *s, KeyCache *kc,
         int v, span;
         if (!have_pad)
             return 0;
+        if (radial_deadzone_enabled())
+            return radial_axis_magnitude(port, pad, s->arg, s->sign, deadzone);
         v = axis_value(pad, s->arg) * s->sign;
         if (v <= deadzone)
             return 0;
@@ -1127,12 +1687,16 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
     if (c->device == DEV_PAD)
         have_pad = recomp_pad_read(c->pad, &pad);
 
+    int dz;
+    load_control_options();
+    dz = effective_deadzone(port, c->deadzone);
+
     for (i = 0; i < CONTROL_COUNT; i++) {
         int mag = 0, s;
 
         for (s = 0; s < c->bind[i].count; s++) {
-            int m = source_magnitude(&c->bind[i].src[s], &kc, &pad, have_pad,
-                                     c->deadzone);
+            int m = source_magnitude(port, &c->bind[i].src[s], &kc, &pad, have_pad,
+                                     dz);
             if (m > mag)
                 mag = m;
         }
@@ -1177,6 +1741,8 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
             out->sThumbRY = add_look(out->sThumbRY, look[1]);
         }
     }
+    /* Apply per-port preset, bumper flip, stick layout & Y-axis inversion overrides. */
+    apply_control_overrides(port, out);
     /* The on-screen controls, on top of everything bound (touch_controls.h). */
     if (port == 0)
         recomp_touch_apply(out);
