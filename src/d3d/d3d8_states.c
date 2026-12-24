@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 /* ================================================================
  * Cached state objects
@@ -120,6 +121,7 @@ static uint32_t d3d8_to_rhi_blendop(DWORD op)
     }
 }
 
+
 /* ================================================================
  * State object creation
  * ================================================================ */
@@ -205,6 +207,22 @@ static int depth_clamp(void)
     return on;
 }
 
+/* How much of the title's polygon offset is applied. RECOMP_D3D8_DEPTH_BIAS
+ * is a multiplier, 1 unless set: 0 leaves the offset out, for comparing, and
+ * a large one shows where the title's own is still too small on this host. */
+float d3d8_depth_bias_scale(void)
+{
+    static float scale = -1.0f;
+
+    if (scale < 0.0f) {
+        const char *e = getenv("RECOMP_D3D8_DEPTH_BIAS");
+        scale = e && *e ? (float)atof(e) : 1.0f;
+        if (!(scale >= 0.0f))
+            scale = 1.0f;
+    }
+    return scale;
+}
+
 static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
 {
     RhiRasterDesc rd;
@@ -233,12 +251,24 @@ static void update_rasterizer_state(const DWORD *rs, BOOL scissor)
     rd.scissor = scissor ? 1 : 0;
     rd.multisample = 0;
     rd.antialiased_lines = 0;
+    if (rs[D3DRS_SOLIDOFFSETENABLE] && rd.fill == RHI_FILL_SOLID) {
+        float slope, bias;
 
+        memcpy(&slope, &rs[D3DRS_SLOPESCALEDEPTHBIAS], 4);
+        memcpy(&bias, &rs[D3DRS_DEPTHBIAS], 4);
+        slope *= d3d8_depth_bias_scale();
+        bias *= d3d8_depth_bias_scale();
+        rd.slope_scaled_depth_bias = slope;
+        /* whole steps on the host: a part of one is rounded away from zero,
+         * so an offset asked for is never lost */
+        rd.depth_bias = (int32_t)(bias < 0.0f ? floorf(bias) : ceilf(bias));
+    }
+
+    /* Zeroed padding makes the complete descriptor comparable. */
     if (g_raster_state && memcmp(&rd, &g_last_raster_desc, sizeof(rd)) == 0) return;
 
     rhi_raster_state_destroy(g_raster_state);
     g_raster_state = NULL;
-
     g_raster_state = rhi_raster_state_create(&rd);
     if (!g_raster_state)
         fprintf(stderr, "D3D8: CreateRasterizerState failed\n");
@@ -365,6 +395,10 @@ void d3d8_states_apply_sampler(DWORD stage)
     sd.address_v = d3d8_to_rhi_address(tss[D3DTSS_ADDRESSV] ? tss[D3DTSS_ADDRESSV] : D3DTADDRESS_WRAP);
     sd.address_w = RHI_ADDRESS_WRAP;
     sd.max_anisotropy = tss[D3DTSS_MAXANISOTROPY] ? tss[D3DTSS_MAXANISOTROPY] : 1;
+
+    /* The title's mip bias, a float as its bits. A backend whose device has no
+     * sampler bias says so once and leaves it out (rhi_vulkan.c). */
+    memcpy(&sd.mip_lod_bias, &tss[D3DTSS_MIPMAPLODBIAS], 4);
 
     /* What a BORDER stage reads outside 0..1: the title's D3DTSS_BORDERCOLOR
      * (a D3DCOLOR, ARGB). Left at zero it was transparent black whatever the
