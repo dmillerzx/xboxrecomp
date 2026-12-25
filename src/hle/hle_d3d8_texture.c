@@ -96,6 +96,7 @@ typedef struct {
     unsigned long      screen_copied;   /* hle_d3d8_screen_changes() at the copy */
     unsigned long      screen_clears;   /* hle_d3d8_screen_clears() at the copy */
     unsigned long      copied_draws;    /* screen draws since clear at the copy */
+    unsigned long      last_fb_draws;   /* screen draws since clear at last FB bind */
     unsigned long      drawn_swap;      /* a rendered surface: last made the target */
     /* P8: the host texture holds the texels expanded through a palette, and
      * this is the checksum of that palette (0: not known, bake again). */
@@ -904,10 +905,21 @@ static IDirect3DTexture8 *framebuffer_texture(IDirect3DDevice8 *dev, uint32_t va
         if (!coalesce) {
             need_copy = (e->checked_swap != now || e->screen_copied != changes);
         } else {
+            /* Only coalesce immediate back-to-back post-process bursts (e.g.
+             * TS2 3-tap bloom or TSFP 4-tap frosted-glass blur where draws
+             * advance by <= 1 between consecutive framebuffer binds). If
+             * intervening HUD/particle draws ran since the previous bind
+             * (e.g. TSFP draws RANK/RADAR/ammo/snow before a fullscreen
+             * ONE,ZERO color-grade pass), recopy so those draws are not
+             * overwritten by a stale pre-HUD snapshot. */
+            int burst = (e->checked_swap == now && e->screen_clears == clears &&
+                         draws <= e->last_fb_draws + 1u);
             need_copy = (e->checked_swap != now) ||
                         (e->screen_clears != clears) ||
-                        (e->screen_copied != changes && e->copied_draws < 8u && draws >= 8u);
+                        (e->screen_copied != changes &&
+                         ((e->copied_draws < 8u && draws >= 8u) || !burst));
         }
+        e->last_fb_draws = draws;
         if (need_copy) {
             e->checked_swap = now;
             e->screen_copied = changes;

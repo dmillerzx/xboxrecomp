@@ -141,6 +141,13 @@ int rhi_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
 {
     return g_rhi->occlusion_result ? g_rhi->occlusion_result(t, samples) : -1;
 }
+
+int rhi_occlusion_poll(const RhiOcclusion *t, uint64_t *samples)
+{
+    if (g_rhi->occlusion_poll)
+        return g_rhi->occlusion_poll(t, samples);
+    return g_rhi->occlusion_result ? g_rhi->occlusion_result(t, samples) : -1;
+}
 int rhi_image_readback(RhiImage *img, uint32_t sub, void *dst, uint32_t dst_pitch)
 {
     return g_rhi->image_readback(img, sub, dst, dst_pitch);

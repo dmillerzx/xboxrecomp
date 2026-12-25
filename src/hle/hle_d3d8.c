@@ -6896,32 +6896,39 @@ void hle_d3d8_pb_report(uint32_t value)
         g_vis[i].offset = value & 0x00FFFFFFu;
 }
 
-/* Every closed test not yet counted, counted: the first waits for the GPU,
- * the rest find their queries finished. A title asks for its tests after
- * closing the whole batch (Constantine about 30 tests later), and drawing
- * goes on between the asks, so answering one at a time waited on the GPU
- * some 80 times a frame and cost a fifth of the frame rate. */
-static void visibility_count_all(void)
+/* Every closed test not yet counted, counted: when non-blocking, harvests
+ * only queries whose GPU submission has already retired so pollers like TS2
+ * and TSFP never trigger a mid-frame flush_wait() on tile-based GPUs. When
+ * blocking (a title spinning in place on the same test in the same frame, e.g.
+ * Halo or Constantine), waits once for the GPU and harvests the whole batch. */
+static void visibility_count_all(int block)
 {
     uint32_t back, n = g_vis_n < VIS_TESTS ? g_vis_n : VIS_TESTS;
 
     for (back = 1; back <= n; back++) {
         uint32_t i = (g_vis_n - back) % VIS_TESTS;
         uint64_t samples;
+        int rc;
 
         if (g_vis[i].have || !g_vis[i].offset)
             continue;
-        if (rhi_occlusion_result(&g_vis[i].t, &samples) == 0)
+        rc = block ? rhi_occlusion_result(&g_vis[i].t, &samples)
+                   : rhi_occlusion_poll(&g_vis[i].t, &samples);
+        if (rc == 0) {
             g_vis[i].pixels = (uint32_t)((double)samples * g_vis[i].scale + 0.5);
-        else
+            g_vis[i].have = 1;
+        } else if (rc < 0) {
             g_vis[i].offset = 0;          /* its queries were reused: no answer */
-        g_vis[i].have = 1;
+            g_vis[i].have = 1;
+        }
+        /* rc == 1: still running on the GPU; leave have == 0 for a later poll. */
     }
 }
 
 /* The host's count for test `index`, from the newest closed test whose
- * report offset names that slot. 0 with *pixels set, -1 when there is none. */
-static int visibility_count(uint32_t index, uint32_t *pixels)
+ * report offset names that slot. 0 with *pixels set, 1 while the GPU is still
+ * running it (non-blocking), or -1 when there is none / reused. */
+static int visibility_count(uint32_t index, uint32_t *pixels, int block)
 {
     uint32_t back, n = g_vis_n < VIS_TESTS ? g_vis_n : VIS_TESTS;
 
@@ -6931,9 +6938,11 @@ static int visibility_count(uint32_t index, uint32_t *pixels)
         if (!g_vis[i].offset || ((g_vis[i].offset >> 4) & 0xFFu) != (index & 0xFFu))
             continue;
         if (!g_vis[i].have)
-            visibility_count_all();
+            visibility_count_all(block);
         if (!g_vis[i].offset)
             return -1;
+        if (!g_vis[i].have)
+            return 1;
         *pixels = g_vis[i].pixels;
         return 0;
     }
@@ -6969,6 +6978,7 @@ static int visibility_count(uint32_t index, uint32_t *pixels)
  * polled a frame at a time keeps seeing "not yet", as it does without
  * this replacement. */
 #define VISIBILITY_SPIN 64u
+#define VISIBILITY_BLOCK_SPIN 4u
 HLE_ORIGINAL(D3DDevice_GetVisibilityTestResult);
 HLE_EXPORT(D3DDevice_GetVisibilityTestResult)
 {
@@ -6985,11 +6995,19 @@ HLE_EXPORT(D3DDevice_GetVisibilityTestResult)
     HLE_CALL_ORIGINAL(D3DDevice_GetVisibilityTestResult);
     if (g_eax != 0x88760828u)                 /* not D3DERR_TESTINCOMPLETE */
         return;
+    if (index != spin_index || g_shadow_swaps != spin_swap) {
+        spin_index = index;                   /* another test, or a new frame */
+        spin_swap = g_shadow_swaps;
+        spin_polls = 0;
+    }
+    ++spin_polls;
     if (visibility_on()) {
         uint32_t counted;
+        int rc;
 
         hle_d3d8_push_constants_sync();       /* the End this asks about */
-        if (visibility_count(index, &counted) == 0) {
+        rc = visibility_count(index, &counted, spin_polls >= VISIBILITY_BLOCK_SPIN);
+        if (rc == 0) {
             if (result_va)
                 HLE_MEM32(result_va) = counted;
             if (stamp_va) {
@@ -7001,6 +7019,8 @@ HLE_EXPORT(D3DDevice_GetVisibilityTestResult)
                         "(test %u: %u sample(s))\n", index, counted);
             HLE_RETURN(0);                    /* S_OK */
         }
+        if (rc == 1)
+            return;                           /* GPU still running: D3DERR_TESTINCOMPLETE */
     }
     if (executor < 0) {
         const char *e = getenv("RECOMP_HLE_D3D8_VISIBLE_PIXELS");
@@ -7009,12 +7029,7 @@ HLE_EXPORT(D3DDevice_GetVisibilityTestResult)
     }
     if (executor)
         return;                               /* the executor will write it */
-    if (index != spin_index || g_shadow_swaps != spin_swap) {
-        spin_index = index;                   /* another test, or a new frame */
-        spin_swap = g_shadow_swaps;
-        spin_polls = 0;
-    }
-    if (++spin_polls < VISIBILITY_SPIN) {
+    if (spin_polls < VISIBILITY_SPIN) {
         if (polled++ == 0) {
             fprintf(stderr, "[HLE-D3D8] visibility test %u: no GPU report; left "
                     "incomplete unless the title asks %u times in one frame "

@@ -488,11 +488,15 @@ void rhi_clear_depth(RhiView *v, uint32_t flags, float depth, uint8_t stencil);
  * been reused since (a result asked for long after its frame). */
 typedef struct RhiOcclusion {
     uint32_t first, count, generation;
+    uint64_t serial;
 } RhiOcclusion;
 
 int  rhi_occlusion_begin(void);          /* 0 when counting has started */
 void rhi_occlusion_end(RhiOcclusion *out);
 int  rhi_occlusion_result(const RhiOcclusion *t, uint64_t *samples);
+/* Non-blocking poll: 0 with *samples set, 1 while the GPU is still running
+ * the test's draws (no flush/wait), or -1 if invalid/reused/unsupported. */
+int  rhi_occlusion_poll(const RhiOcclusion *t, uint64_t *samples);
 
 /* ---- backends ----------------------------------------------------------------- */
 

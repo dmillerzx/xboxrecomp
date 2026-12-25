@@ -93,6 +93,7 @@ int rhi_vk_dxc_compile(uint32_t stage, const RhiShaderSource *src,
 #define MAX_VB          16
 #define MAX_TEX         16
 #define OCCL_QUERIES 8192u   /* rhi_occlusion_*: one a counted draw */
+#define OCCL_HALF    (OCCL_QUERIES / 2u)
 #define MAX_UBO         8
 #define MAX_REFL        32
 
@@ -360,10 +361,13 @@ static struct {
     } bound_ib;
 
     /* Occlusion counting (rhi_occlusion_*): one query a draw while a test is
-     * open, taken in order from the pool and reset from the host when the
-     * pool is used up. A generation tells a test whose queries were reused. */
+     * open, split across two halves so wrapping resets only the older half
+     * without flushing the active frame. Each half tracks its own generation
+     * and highest submission serial for non-blocking polling. */
     VkQueryPool      occl_pool;
-    uint32_t         occl_next, occl_first, occl_gen;
+    uint32_t         occl_next, occl_first;
+    uint32_t         occl_half, occl_half_gen[2];
+    uint64_t         occl_half_serial[2], occl_test_serial;
     int              occl_counting, occl_overflow;
 
     /* Lightweight Vulkan profiler (RECOMP_STAGE_PROFILE=1). */
@@ -2696,8 +2700,6 @@ static RhiImage *v_image_create(const RhiImageDesc *d, const RhiSubresourceData 
              * reads a target before writing it reads the same either way. */
             static const float zero[4] = { 0 };
             clear_image(img, 0, img->desc.mip_levels, 0, ci.arrayLayers, img->aspect, zero, 0.0f, 0);
-        } else {
-            full_barrier(cmd());
         }
     }
     if (initial) {
@@ -4559,12 +4561,19 @@ static int prepare_draw(void)
  * render-target change, which ends the scope. 1 when this draw is counted. */
 static int occl_draw_begin(void)
 {
+    uint32_t limit = (V.occl_half + 1u) * OCCL_HALF;
+    uint64_t ser;
     if (!V.occl_counting)
         return 0;
-    if (V.occl_next >= OCCL_QUERIES) {
+    if (V.occl_next >= limit) {
         V.occl_overflow = 1;
         return 0;
     }
+    ser = V.submitted + 1u;
+    if (ser > V.occl_test_serial)
+        V.occl_test_serial = ser;
+    if (ser > V.occl_half_serial[V.occl_half])
+        V.occl_half_serial[V.occl_half] = ser;
     vkCmdBeginQuery(cmd(), V.occl_pool, V.occl_next,
                     V.feat_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     return 1;
@@ -4612,20 +4621,33 @@ static void v_draw_indexed(uint32_t n, uint32_t first, int32_t base)
 
 static int v_occlusion_begin(void)
 {
+    uint32_t h = V.occl_half;
+    uint32_t end = (h + 1u) * OCCL_HALF;
     if (!V.occl_pool)
         return -1;
-    /* Room for a test's draws, or start the pool again: everything recorded
-     * is finished first, so no query being reset is still in flight. A test
-     * still waiting for its answer from before then reads as reused. */
-    if (V.occl_next > OCCL_QUERIES - OCCL_QUERIES / 8) {
-        flush_wait();
-        vkResetQueryPool(V.dev, V.occl_pool, 0, OCCL_QUERIES);
-        V.occl_next = 0;
-        V.occl_gen++;
+    /* Switch to the other half before running out of queries: wait only for
+     * the other half's already-submitted serial (normally already retired
+     * frames ago, 0 ms wait and no mid-frame flush) before host-resetting it. */
+    if (V.occl_next > end - OCCL_HALF / 8u) {
+        uint32_t next_h = h ^ 1u;
+        uint64_t need = V.occl_half_serial[next_h];
+        update_completed();
+        if (need > V.completed) {
+            if (need > V.submitted)
+                flush_wait();
+            else
+                wait_serial(need);
+        }
+        vkResetQueryPool(V.dev, V.occl_pool, next_h * OCCL_HALF, OCCL_HALF);
+        V.occl_half = next_h;
+        V.occl_next = next_h * OCCL_HALF;
+        V.occl_half_gen[next_h]++;
+        V.occl_half_serial[next_h] = 0;
     }
     V.occl_counting = 1;
     V.occl_overflow = 0;
     V.occl_first = V.occl_next;
+    V.occl_test_serial = 0;
     return 0;
 }
 
@@ -4635,21 +4657,34 @@ static void v_occlusion_end(RhiOcclusion *out)
         return;
     out->first = V.occl_first;
     out->count = V.occl_next - V.occl_first;
-    out->generation = V.occl_overflow ? ~V.occl_gen : V.occl_gen;
+    out->generation = V.occl_overflow ? ~V.occl_half_gen[V.occl_half]
+                                      : V.occl_half_gen[V.occl_half];
+    out->serial = V.occl_test_serial;
     V.occl_counting = 0;
 }
 
-static int v_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
+static int occl_read(const RhiOcclusion *t, uint64_t *samples, int block)
 {
     uint64_t r[256];
-    uint32_t done = 0;
+    uint32_t done = 0, h;
 
     *samples = 0;
-    if (!V.occl_pool || t->generation != V.occl_gen)
+    if (!V.occl_pool || t->first >= OCCL_QUERIES)
+        return -1;
+    h = t->first / OCCL_HALF;
+    if (t->generation != V.occl_half_gen[h])
         return -1;
     if (!t->count)
         return 0;
-    flush_wait();
+    update_completed();
+    if (t->serial > V.completed) {
+        if (!block)
+            return 1;
+        if (t->serial > V.submitted)
+            flush_wait();
+        else
+            wait_serial(t->serial);
+    }
     while (done < t->count) {
         uint32_t n = t->count - done, k;
         if (n > 256)
@@ -4663,6 +4698,16 @@ static int v_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
         done += n;
     }
     return 0;
+}
+
+static int v_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
+{
+    return occl_read(t, samples, 1);
+}
+
+static int v_occlusion_poll(const RhiOcclusion *t, uint64_t *samples)
+{
+    return occl_read(t, samples, 0);
 }
 
 static uint32_t v_swapchain_transform(void)
@@ -4688,6 +4733,7 @@ const RhiBackend rhi_vulkan_backend = {
     v_image_copy,
     v_occlusion_begin, v_occlusion_end, v_occlusion_result,
     v_swapchain_transform,
+    v_occlusion_poll,
 };
 
 #endif /* RHI_HAVE_VULKAN */

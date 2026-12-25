@@ -964,11 +964,12 @@ BOOL d3d8_GetScissor(RhiRect *out)
         LONG gw = (LONG)d3d8_GetGuestWidth();
         LONG gh = (LONG)d3d8_GetGuestHeight();
         /* Xbox D3DDevice_SetScissors passes inclusive x2/y2 (e.g. 639,479 for
-         * a 640x480 target), whereas D3D11/Vulkan scissor right/bottom are
-         * exclusive. Expand full-edge inclusive bounds by 1 guest pixel so the
-         * rightmost column and bottom row are not clipped out. */
-        LONG gx2 = (g_scissor.right == gw - 1) ? gw : g_scissor.right;
-        LONG gy2 = (g_scissor.bottom == gh - 1) ? gh : g_scissor.bottom;
+         * a 640x480 target, or adjacent portal splits 0..322 and 323..639 in
+         * TimeSplitters Temple), whereas D3D11/Vulkan scissor right/bottom are
+         * exclusive. Expand any valid inclusive bound (< gw/gh) by 1 guest
+         * pixel so neither edge pixels nor interior portal seams are clipped. */
+        LONG gx2 = (g_scissor.right >= g_scissor.left && g_scissor.right < gw) ? g_scissor.right + 1 : g_scissor.right;
+        LONG gy2 = (g_scissor.bottom >= g_scissor.top && g_scissor.bottom < gh) ? g_scissor.bottom + 1 : g_scissor.bottom;
         float left = g_scissor.left * sx, right = gx2 * sx;
         float k, cx;
 

@@ -1425,6 +1425,26 @@ static int d_occlusion_result(const RhiOcclusion *t, uint64_t *samples)
     return 0;
 }
 
+static int d_occlusion_poll(const RhiOcclusion *t, uint64_t *samples)
+{
+    UINT64 n = 0;
+    HRESULT hr;
+
+    *samples = 0;
+    if (!t->count)
+        return 0;
+    if (t->first >= OCCL_SLOTS || !g_occl[t->first] || g_occl_uses[t->first] != t->generation)
+        return -1;
+    hr = ID3D11DeviceContext_GetData(g_ctx, (ID3D11Asynchronous *)g_occl[t->first],
+                                     &n, sizeof n, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE)
+        return 1;
+    if (FAILED(hr))
+        return -1;
+    *samples = n;
+    return 0;
+}
+
 const RhiBackend rhi_d3d11_backend = {
     "d3d11",
     d_device_create, d_device_destroy, d_device_ready, d_swapchain_view, d_swapchain_resize,
@@ -1442,6 +1462,8 @@ const RhiBackend rhi_d3d11_backend = {
     d_set_raster_state, d_draw, d_draw_indexed, d_clear_color, d_clear_depth,
     d_image_copy,
     d_occlusion_begin, d_occlusion_end, d_occlusion_result,
+    NULL,
+    d_occlusion_poll,
 };
 
 #endif /* _WIN32 */
