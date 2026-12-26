@@ -20,10 +20,9 @@
 #include <string.h>
 
 #include "hle.h"
-#include "../kernel/xbox_memory_layout.h"   /* xbox_EnvSwitch */
-
-#if defined(_WIN32)
-#include <windows.h>
+#include "../kernel/kernel.h"                /* xbox_translate_path, xbox_host_char */
+#include "../kernel/xbox_memory_layout.h"    /* xbox_EnvSwitch */
+#include "../platform/host_timer.h"          /* host_time_ns */
 
 #include "audio_output.h"
 #include "xbox_adpcm.h"
@@ -34,9 +33,6 @@
 /* hle_d3d8.c: where the playing movie's surface keeps its texels, so a frame
  * that never samples them can have the picture drawn over it. 0 when none. */
 void hle_d3d8_movie_surface(uint32_t data, uint32_t xbox_format);
-
-/* kernel_path.c: an Xbox path to the host file it names. */
-BOOL xbox_translate_path(const char *xbox_path, WCHAR *host_path_buf, DWORD buf_size);
 
 #define MAX_MOVIES      4
 #define MAX_CATCH_UP    8u          /* pictures decoded in one poll when behind */
@@ -49,7 +45,7 @@ typedef struct {
     uint8_t *bgra;
     uint32_t w, h;
     int      started;
-    LARGE_INTEGER start;
+    int64_t  start_ns;
 
     /* The next picture, read and not yet due. */
     int      have_next;
@@ -72,7 +68,6 @@ typedef struct {
 } movie;
 
 static movie g_movies[MAX_MOVIES];
-static LARGE_INTEGER g_qpf;
 
 static movie *get(int handle)
 {
@@ -191,16 +186,18 @@ static void feed_audio(movie *m)
  * together and played without gaps, the two stay together anyway. */
 static uint32_t movie_clock(movie *m)
 {
-    LARGE_INTEGER now;
-
-    QueryPerformanceCounter(&now);
-    return (uint32_t)((now.QuadPart - m->start.QuadPart) * 1000 / g_qpf.QuadPart);
+    int64_t elapsed_ns = host_time_ns() - m->start_ns;
+    return elapsed_ns > 0 ? (uint32_t)(elapsed_ns / 1000000LL) : 0u;
 }
 
 int xmv_play_open(uint32_t source_va, uint32_t *width, uint32_t *height)
 {
     char path[300];
-    WCHAR host[MAX_PATH * 2];
+#if defined(_WIN32)
+    xbox_host_char host[MAX_PATH * 2];
+#else
+    xbox_host_char host[4096];
+#endif
     FILE *f;
     movie *m = NULL;
     int i;
@@ -219,7 +216,11 @@ int xmv_play_open(uint32_t source_va, uint32_t *width, uint32_t *height)
         }
     if (!m)
         return 0;
+#if defined(_WIN32)
     if (!xbox_translate_path(path, host, MAX_PATH * 2) || !(f = _wfopen(host, L"rb"))) {
+#else
+    if (!xbox_translate_path(path, host, (DWORD)(sizeof host)) || !(f = fopen(host, "rb"))) {
+#endif
         fprintf(stderr, "[XMV] %s: not found on the host; the movie is skipped\n", path);
         return 0;
     }
@@ -252,8 +253,6 @@ int xmv_play_open(uint32_t source_va, uint32_t *width, uint32_t *height)
         if (!m->audio)
             fprintf(stderr, "[XMV] %s: sound codec 0x%04X is not played\n", path, t->codec);
     }
-    if (!g_qpf.QuadPart)
-        QueryPerformanceFrequency(&g_qpf);
     m->used = 1;
     *width = m->w;
     *height = m->h;
@@ -271,7 +270,7 @@ void xmv_play_start(int handle)
         return;
     m->started = 1;
     recomp_audio_output_reset_voice(RECOMP_AUDIO_SLOT_MOVIE);
-    QueryPerformanceCounter(&m->start);
+    m->start_ns = host_time_ns();
 }
 
 /* The next picture into m->next, if there is one. */
@@ -454,21 +453,3 @@ void xmv_play_close(int handle)
     free(m->pcm);
     memset(m, 0, sizeof *m);
 }
-
-#else  /* !_WIN32: no host player yet */
-
-int xmv_play_open(uint32_t source_va, uint32_t *width, uint32_t *height)
-{
-    (void)source_va; (void)width; (void)height;
-    return 0;
-}
-void xmv_play_start(int handle) { (void)handle; }
-uint32_t xmv_play_update(int handle, uint32_t surface_va, uint32_t *pts_ms)
-{
-    (void)handle; (void)surface_va; (void)pts_ms;
-    return 2u;
-}
-uint32_t xmv_play_time(int handle) { (void)handle; return 0; }
-void xmv_play_close(int handle) { (void)handle; }
-
-#endif

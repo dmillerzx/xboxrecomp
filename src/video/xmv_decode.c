@@ -20,8 +20,10 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#include <libavutil/mem.h>
 #include <libavutil/pixfmt.h>
 
+#if !defined(XMV_STATIC_FFMPEG)
 #if defined(_WIN32)
 #include <windows.h>
 typedef HMODULE lib_t;
@@ -67,6 +69,7 @@ static void *lib_sym(lib_t l, const char *s) { return dlsym(l, s); }
 /* A dylib/so records its own dependencies, so swresample needs no help. */
 #define SWRESAMPLE_NAME NULL
 #endif
+#endif /* !XMV_STATIC_FFMPEG */
 
 static struct {
     int tried, ok;
@@ -86,63 +89,84 @@ static struct {
 /* Load once; 1 if FFmpeg is usable. */
 static int ff_load(void)
 {
-    const char *dirs[4];
-    lib_t codec = NULL, util = NULL;
-    int i;
-
     if (ff.tried)
         return ff.ok;
     ff.tried = 1;
-    dirs[0] = NULL;                          /* beside the executable / system path */
-    dirs[1] = getenv("RECOMP_FFMPEG_DIR");
-#ifdef XMV_FFMPEG_BIN
-    dirs[2] = XMV_FFMPEG_BIN;                /* this checkout, for development */
-#else
-    dirs[2] = NULL;
-#endif
-#if defined(__APPLE__)
-    /* dlopen does not look beside the executable by itself on macOS. */
-    dirs[3] = "@executable_path";
-#else
-    dirs[3] = NULL;
-#endif
-    for (i = 0; i < 4 && !codec; i++) {
-        if (i > 0 && !dirs[i])
-            continue;
-        util = lib_open(dirs[i], AVUTIL_NAME);
-        if (!util)
-            continue;
-        if (SWRESAMPLE_NAME)
-            lib_open(dirs[i], SWRESAMPLE_NAME);
-        codec = lib_open(dirs[i], AVCODEC_NAME);
-    }
-    if (!codec || !util) {
-        fprintf(stderr, "[XMV] no FFmpeg (%s, %s) beside the executable, in "
-                "RECOMP_FFMPEG_DIR or in third_party/ffmpeg/bin: movies are skipped\n",
-                AVCODEC_NAME, AVUTIL_NAME);
-        fflush(stderr);
-        return 0;
-    }
-#define LOAD(field, lib, name) \
-    if (!(*(void **)&ff.field = lib_sym(lib, name))) { \
-        fprintf(stderr, "[XMV] FFmpeg is missing %s: movies are skipped\n", name); \
-        return 0; }
-    LOAD(find_decoder_by_name, codec, "avcodec_find_decoder_by_name");
-    LOAD(alloc_context3, codec, "avcodec_alloc_context3");
-    LOAD(open2, codec, "avcodec_open2");
-    LOAD(free_context, codec, "avcodec_free_context");
-    LOAD(send_packet, codec, "avcodec_send_packet");
-    LOAD(receive_frame, codec, "avcodec_receive_frame");
-    LOAD(packet_alloc, codec, "av_packet_alloc");
-    LOAD(packet_free, codec, "av_packet_free");
-    LOAD(frame_alloc, util, "av_frame_alloc");
-    LOAD(frame_free, util, "av_frame_free");
-    LOAD(mallocz, util, "av_mallocz");
-#undef LOAD
+#if defined(XMV_STATIC_FFMPEG)
+    ff.find_decoder_by_name = avcodec_find_decoder_by_name;
+    ff.alloc_context3       = avcodec_alloc_context3;
+    ff.open2                = avcodec_open2;
+    ff.free_context         = avcodec_free_context;
+    ff.send_packet          = avcodec_send_packet;
+    ff.receive_frame        = avcodec_receive_frame;
+    ff.packet_alloc         = av_packet_alloc;
+    ff.packet_free          = av_packet_free;
+    ff.frame_alloc          = av_frame_alloc;
+    ff.frame_free           = av_frame_free;
+    ff.mallocz              = av_mallocz;
     ff.ok = 1;
-    fprintf(stderr, "[XMV] FFmpeg %s loaded for movie playback\n", AVCODEC_NAME);
+    fprintf(stderr, "[XMV] FFmpeg static libavcodec (%d) loaded for movie playback\n",
+            LIBAVCODEC_VERSION_MAJOR);
     fflush(stderr);
     return 1;
+#else
+    {
+        const char *dirs[4];
+        lib_t codec = NULL, util = NULL;
+        int i;
+
+        dirs[0] = NULL;                          /* beside the executable / system path */
+        dirs[1] = getenv("RECOMP_FFMPEG_DIR");
+#ifdef XMV_FFMPEG_BIN
+        dirs[2] = XMV_FFMPEG_BIN;                /* this checkout, for development */
+#else
+        dirs[2] = NULL;
+#endif
+#if defined(__APPLE__)
+        /* dlopen does not look beside the executable by itself on macOS. */
+        dirs[3] = "@executable_path";
+#else
+        dirs[3] = NULL;
+#endif
+        for (i = 0; i < 4 && !codec; i++) {
+            if (i > 0 && !dirs[i])
+                continue;
+            util = lib_open(dirs[i], AVUTIL_NAME);
+            if (!util)
+                continue;
+            if (SWRESAMPLE_NAME)
+                lib_open(dirs[i], SWRESAMPLE_NAME);
+            codec = lib_open(dirs[i], AVCODEC_NAME);
+        }
+        if (!codec || !util) {
+            fprintf(stderr, "[XMV] no FFmpeg (%s, %s) beside the executable, in "
+                    "RECOMP_FFMPEG_DIR or in third_party/ffmpeg/bin: movies are skipped\n",
+                    AVCODEC_NAME, AVUTIL_NAME);
+            fflush(stderr);
+            return 0;
+        }
+#define LOAD(field, lib, name) \
+        if (!(*(void **)&ff.field = lib_sym(lib, name))) { \
+            fprintf(stderr, "[XMV] FFmpeg is missing %s: movies are skipped\n", name); \
+            return 0; }
+        LOAD(find_decoder_by_name, codec, "avcodec_find_decoder_by_name");
+        LOAD(alloc_context3, codec, "avcodec_alloc_context3");
+        LOAD(open2, codec, "avcodec_open2");
+        LOAD(free_context, codec, "avcodec_free_context");
+        LOAD(send_packet, codec, "avcodec_send_packet");
+        LOAD(receive_frame, codec, "avcodec_receive_frame");
+        LOAD(packet_alloc, codec, "av_packet_alloc");
+        LOAD(packet_free, codec, "av_packet_free");
+        LOAD(frame_alloc, util, "av_frame_alloc");
+        LOAD(frame_free, util, "av_frame_free");
+        LOAD(mallocz, util, "av_mallocz");
+#undef LOAD
+        ff.ok = 1;
+        fprintf(stderr, "[XMV] FFmpeg %s loaded for movie playback\n", AVCODEC_NAME);
+        fflush(stderr);
+        return 1;
+    }
+#endif
 }
 
 struct xmv_video_decoder {
