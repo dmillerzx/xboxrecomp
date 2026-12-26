@@ -251,6 +251,7 @@ static struct {
     VkFormat                 depth24;       /* D24S8, or D32S8 where there is none */
     int feat_depth_clamp, feat_fill, feat_bias_clamp, feat_aniso, feat_border, feat_lod_bias;
     int feat_query_reset, feat_precise;
+    int is_vk13, is_mali, disable_pcache;
     int                      validation;
 
     VkDescriptorSetLayout    set_layout;
@@ -1586,6 +1587,29 @@ static int ci_contains(const char *hay, const char *needle)
     return 0;
 }
 
+static void write_gpu_launch_error(const char *msg)
+{
+#if defined(__ANDROID__)
+    const char *files = getenv("RECOMP_FILES_DIR");
+    char path[1024];
+    FILE *f;
+
+    if (!msg || !*msg)
+        return;
+    if (files && *files)
+        snprintf(path, sizeof path, "%s/last_launch_error.txt", files);
+    else
+        snprintf(path, sizeof path, "last_launch_error.txt");
+    f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+#else
+    (void)msg;
+#endif
+}
+
 static int pick_physical_device(void)
 {
     VkPhysicalDevice pds[8];
@@ -1599,6 +1623,7 @@ static int pick_physical_device(void)
     VKCHECK(vkEnumeratePhysicalDevices(V.instance, &n, pds), "vkEnumeratePhysicalDevices");
     if (!n) {
         fprintf(stderr, "[RHI] vulkan: no Vulkan device\n");
+        write_gpu_launch_error("No Vulkan GPU device found on this Android device.");
         return -1;
     }
     for (i = 0; i < n; i++) {
@@ -1632,12 +1657,31 @@ static int pick_physical_device(void)
         pick = (uint32_t)wanted;
     V.pd = pds[pick];
     vkGetPhysicalDeviceProperties(V.pd, &V.props);
-    if (V.props.apiVersion < VK_API_VERSION_1_3) {
-        fprintf(stderr, "[RHI] vulkan: %s is Vulkan %u.%u; this backend needs 1.3\n",
-                V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
-                VK_API_VERSION_MINOR(V.props.apiVersion));
+    if (V.props.apiVersion < VK_API_VERSION_1_2) {
+        char err[512];
+        snprintf(err, sizeof err,
+                 "Unsupported GPU driver: %s reports Vulkan %u.%u (requires Vulkan 1.3, or 1.2 with dynamic rendering + sync2 + push descriptors).%s",
+                 V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+                 VK_API_VERSION_MINOR(V.props.apiVersion),
+                 V.props.vendorID == 0x5143u
+                     ? " On Adreno devices, tap 'Import Turnip / GPU Driver (.zip)' to install Mesa Turnip."
+                     : "");
+        fprintf(stderr, "[RHI] vulkan: %s\n", err);
+        write_gpu_launch_error(err);
         return -1;
     }
+    V.is_vk13 = (V.props.apiVersion >= VK_API_VERSION_1_3);
+    V.is_mali = (V.props.vendorID == 0x13B5u);
+    {
+        const char *pc_env = getenv("RECOMP_VK_PIPELINE_CACHE");
+        if (pc_env && *pc_env)
+            V.disable_pcache = (strcmp(pc_env, "0") == 0);
+        else
+            V.disable_pcache = V.is_mali;
+    }
+    if (V.is_mali)
+        fprintf(stderr, "[RHI] vulkan: ARM Mali GPU detected (0x13B5, %s): enabling Mali safety guards (disk pipeline cache %s, conservative upload sync)\n",
+                V.props.deviceName, V.disable_pcache ? "disabled" : "forced on");
     return 0;
 }
 
@@ -1650,24 +1694,73 @@ static int create_device(void)
     VkPhysicalDeviceFeatures2 have = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     VkPhysicalDeviceVulkan12Features have12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceVulkan13Features have13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR have_dr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
+    VkPhysicalDeviceSynchronization2FeaturesKHR have_s2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR };
+    VkPhysicalDeviceMaintenance4FeaturesKHR have_m4 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT have_eds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT have_eds2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
     VkPhysicalDeviceCustomBorderColorFeaturesEXT have_cb = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR fdr = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
+    VkPhysicalDeviceSynchronization2FeaturesKHR fs2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR };
+    VkPhysicalDeviceMaintenance4FeaturesKHR fm4 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
     VkPhysicalDeviceCustomBorderColorFeaturesEXT fcb = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    const char *exts[4];
+    const char *exts[12];
     uint32_t next = 0;
     int border_ext = has_device_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     /* A portability driver (MoltenVK) lists VK_KHR_portability_subset and
      * must have it enabled; its features say what it cannot do. */
     int portability = has_device_ext(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
     VkPhysicalDevicePortabilitySubsetFeaturesKHR have_ps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR };
+    void **tail_have = NULL;
+    void **tail_en = NULL;
 
     if (!has_device_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
-        fprintf(stderr, "[RHI] vulkan: %s has no push descriptors, which this backend needs\n",
-                V.props.deviceName);
+        char err[512];
+        snprintf(err, sizeof err,
+                 "Unsupported GPU driver: %s lacks VK_KHR_push_descriptor.%s",
+                 V.props.deviceName,
+                 V.props.vendorID == 0x5143u
+                     ? " Tap 'Import Turnip / GPU Driver (.zip)' to install Mesa Turnip."
+                     : "");
+        fprintf(stderr, "[RHI] vulkan: %s\n", err);
+        write_gpu_launch_error(err);
         return -1;
+    }
+    if (!V.is_vk13) {
+        static const char *const vk12_req[] = {
+            VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+            VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+            VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
+            VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+            VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+        };
+        char missing[256] = "";
+        size_t mlen = 0;
+        for (i = 0; i < (uint32_t)(sizeof vk12_req / sizeof vk12_req[0]); i++) {
+            if (!has_device_ext(vk12_req[i])) {
+                mlen += (size_t)snprintf(missing + mlen, sizeof missing - mlen,
+                                         "%s%s", mlen ? ", " : "", vk12_req[i]);
+            }
+        }
+        if (mlen > 0) {
+            char err[512];
+            snprintf(err, sizeof err,
+                     "Unsupported GPU driver: %s (Vulkan %u.%u) is missing required extensions: %s.%s",
+                     V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
+                     VK_API_VERSION_MINOR(V.props.apiVersion), missing,
+                     V.props.vendorID == 0x5143u
+                         ? " Tap 'Import Turnip / GPU Driver (.zip)' to install Mesa Turnip."
+                         : "");
+            fprintf(stderr, "[RHI] vulkan: %s\n", err);
+            write_gpu_launch_error(err);
+            return -1;
+        }
     }
     vkGetPhysicalDeviceQueueFamilyProperties(V.pd, &nq, q);
     for (i = 0; i < nq; i++) {
@@ -1678,6 +1771,7 @@ static int create_device(void)
     }
     if (i == nq) {
         fprintf(stderr, "[RHI] vulkan: no queue both draws and presents to this window\n");
+        write_gpu_launch_error("Vulkan device has no graphics+present queue.");
         return -1;
     }
     V.qfamily = i;
@@ -1686,12 +1780,26 @@ static int create_device(void)
     qci.pQueuePriorities = &prio;
 
     have.pNext = &have12;
-    have12.pNext = &have13;
-    have13.pNext = border_ext ? &have_cb : NULL;
-    if (portability) {
-        have_ps.pNext = have13.pNext;
-        have13.pNext = &have_ps;
+    if (V.is_vk13) {
+        have12.pNext = &have13;
+        tail_have = &have13.pNext;
+    } else {
+        have12.pNext = &have_dr;
+        have_dr.pNext = &have_s2;
+        have_s2.pNext = &have_m4;
+        have_m4.pNext = &have_eds;
+        have_eds.pNext = &have_eds2;
+        tail_have = &have_eds2.pNext;
     }
+    if (border_ext) {
+        *tail_have = &have_cb;
+        tail_have = &have_cb.pNext;
+    }
+    if (portability) {
+        *tail_have = &have_ps;
+        tail_have = &have_ps.pNext;
+    }
+    *tail_have = NULL;
     vkGetPhysicalDeviceFeatures2(V.pd, &have);
     /* Of the portability subset's gaps, one reaches this renderer: a
      * sampler's LOD bias (D3DTSS_MIPMAPLODBIAS), which Metal has no per-
@@ -1699,11 +1807,35 @@ static int create_device(void)
      * first sampler that asks. The rest (triangle fans, point fill, the
      * tessellation modes) are things the renderer never asks for. */
     V.feat_lod_bias = !portability || have_ps.samplerMipLodBias;
-    if (!have13.dynamicRendering || !have13.synchronization2 || !have13.maintenance4 ||
-        !have12.timelineSemaphore) {
-        fprintf(stderr, "[RHI] vulkan: %s lacks dynamic rendering, synchronization2, "
-                        "maintenance4 or timeline semaphores\n", V.props.deviceName);
-        return -1;
+    if (V.is_vk13) {
+        if (!have13.dynamicRendering || !have13.synchronization2 || !have13.maintenance4 ||
+            !have12.timelineSemaphore) {
+            char err[512];
+            snprintf(err, sizeof err,
+                     "Unsupported GPU driver: %s lacks dynamicRendering/synchronization2/maintenance4/timelineSemaphore.%s",
+                     V.props.deviceName,
+                     V.props.vendorID == 0x5143u
+                         ? " Tap 'Import Turnip / GPU Driver (.zip)' to install Mesa Turnip."
+                         : "");
+            fprintf(stderr, "[RHI] vulkan: %s\n", err);
+            write_gpu_launch_error(err);
+            return -1;
+        }
+    } else {
+        if (!have_dr.dynamicRendering || !have_s2.synchronization2 || !have_m4.maintenance4 ||
+            !have_eds.extendedDynamicState || !have_eds2.extendedDynamicState2 ||
+            !have12.timelineSemaphore) {
+            char err[512];
+            snprintf(err, sizeof err,
+                     "Unsupported GPU driver: %s (Vulkan 1.2) lacks required dynamicRendering/sync2/maintenance4/EDS/timelineSemaphore features.%s",
+                     V.props.deviceName,
+                     V.props.vendorID == 0x5143u
+                         ? " Tap 'Import Turnip / GPU Driver (.zip)' to install Mesa Turnip."
+                         : "");
+            fprintf(stderr, "[RHI] vulkan: %s\n", err);
+            write_gpu_launch_error(err);
+            return -1;
+        }
     }
     f2.features.fillModeNonSolid = V.feat_fill = have.features.fillModeNonSolid;
     f2.features.depthClamp = V.feat_depth_clamp = have.features.depthClamp;
@@ -1717,25 +1849,47 @@ static int create_device(void)
     f12.timelineSemaphore = VK_TRUE;
     f12.scalarBlockLayout = have12.scalarBlockLayout;
     f12.samplerMirrorClampToEdge = have12.samplerMirrorClampToEdge;
-    f13.dynamicRendering = VK_TRUE;
-    f13.synchronization2 = VK_TRUE;
-    /* The vertex programs write every texture coordinate as float4 and some
-     * pixel shaders read float3: D3D11 links that, core Vulkan only with
-     * maintenance4. */
-    f13.maintenance4 = VK_TRUE;
     f2.pNext = &f12;
-    f12.pNext = &f13;
     exts[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     exts[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    if (V.is_vk13) {
+        f13.dynamicRendering = VK_TRUE;
+        f13.synchronization2 = VK_TRUE;
+        /* The vertex programs write every texture coordinate as float4 and some
+         * pixel shaders read float3: D3D11 links that, core Vulkan only with
+         * maintenance4. */
+        f13.maintenance4 = VK_TRUE;
+        f12.pNext = &f13;
+        tail_en = &f13.pNext;
+    } else {
+        fdr.dynamicRendering = VK_TRUE;
+        fs2.synchronization2 = VK_TRUE;
+        fm4.maintenance4 = VK_TRUE;
+        feds.extendedDynamicState = VK_TRUE;
+        feds2.extendedDynamicState2 = VK_TRUE;
+        f12.pNext = &fdr;
+        fdr.pNext = &fs2;
+        fs2.pNext = &fm4;
+        fm4.pNext = &feds;
+        feds.pNext = &feds2;
+        tail_en = &feds2.pNext;
+        exts[next++] = VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+        exts[next++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
+        exts[next++] = VK_KHR_MAINTENANCE_4_EXTENSION_NAME;
+        exts[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+        exts[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
+    }
     if (portability)
         exts[next++] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
     if (border_ext && have_cb.customBorderColors && have_cb.customBorderColorWithoutFormat) {
         fcb.customBorderColors = VK_TRUE;
         fcb.customBorderColorWithoutFormat = VK_TRUE;
-        f13.pNext = &fcb;
+        *tail_en = &fcb;
+        tail_en = &fcb.pNext;
         exts[next++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
         V.feat_border = 1;
     }
+    *tail_en = NULL;
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -1743,6 +1897,39 @@ static int create_device(void)
     dci.ppEnabledExtensionNames = exts;
     VKCHECK(vkCreateDevice(V.pd, &dci, NULL, &V.dev), "vkCreateDevice");
     volkLoadDevice(V.dev);
+    if (!V.is_vk13) {
+        /* Alias promoted Vulkan 1.3 core entry points to their KHR/EXT
+         * counterparts on Vulkan 1.2 devices so draw/submit paths stay unified. */
+        if (!vkCmdBeginRendering) vkCmdBeginRendering = vkCmdBeginRenderingKHR;
+        if (!vkCmdEndRendering) vkCmdEndRendering = vkCmdEndRenderingKHR;
+        if (!vkQueueSubmit2) vkQueueSubmit2 = vkQueueSubmit2KHR;
+        if (!vkCmdPipelineBarrier2) vkCmdPipelineBarrier2 = vkCmdPipelineBarrier2KHR;
+        if (!vkCmdSetViewportWithCount) vkCmdSetViewportWithCount = vkCmdSetViewportWithCountEXT;
+        if (!vkCmdSetScissorWithCount) vkCmdSetScissorWithCount = vkCmdSetScissorWithCountEXT;
+        if (!vkCmdSetCullMode) vkCmdSetCullMode = vkCmdSetCullModeEXT;
+        if (!vkCmdSetFrontFace) vkCmdSetFrontFace = vkCmdSetFrontFaceEXT;
+        if (!vkCmdSetPrimitiveTopology) vkCmdSetPrimitiveTopology = vkCmdSetPrimitiveTopologyEXT;
+        if (!vkCmdSetDepthTestEnable) vkCmdSetDepthTestEnable = vkCmdSetDepthTestEnableEXT;
+        if (!vkCmdSetDepthWriteEnable) vkCmdSetDepthWriteEnable = vkCmdSetDepthWriteEnableEXT;
+        if (!vkCmdSetDepthCompareOp) vkCmdSetDepthCompareOp = vkCmdSetDepthCompareOpEXT;
+        if (!vkCmdSetStencilTestEnable) vkCmdSetStencilTestEnable = vkCmdSetStencilTestEnableEXT;
+        if (!vkCmdSetStencilOp) vkCmdSetStencilOp = vkCmdSetStencilOpEXT;
+        if (!vkCmdBindVertexBuffers2) vkCmdBindVertexBuffers2 = vkCmdBindVertexBuffers2EXT;
+        if (!vkCmdSetDepthBiasEnable) vkCmdSetDepthBiasEnable = vkCmdSetDepthBiasEnableEXT;
+        if (!vkCmdBeginRendering || !vkCmdEndRendering || !vkQueueSubmit2 ||
+            !vkCmdPipelineBarrier2 || !vkCmdSetViewportWithCount || !vkCmdSetScissorWithCount ||
+            !vkCmdSetCullMode || !vkCmdSetFrontFace || !vkCmdSetPrimitiveTopology ||
+            !vkCmdSetDepthTestEnable || !vkCmdSetDepthWriteEnable || !vkCmdSetDepthCompareOp ||
+            !vkCmdSetStencilTestEnable || !vkCmdSetStencilOp || !vkCmdBindVertexBuffers2 ||
+            !vkCmdSetDepthBiasEnable) {
+            fprintf(stderr, "[RHI] vulkan: Vulkan 1.2 KHR/EXT entry point lookup incomplete on %s\n",
+                    V.props.deviceName);
+            write_gpu_launch_error("Vulkan 1.2 driver did not export required KHR/EXT dynamic-rendering or sync2 entry points.");
+            vkDestroyDevice(V.dev, NULL);
+            V.dev = VK_NULL_HANDLE;
+            return -1;
+        }
+    }
     vkGetDeviceQueue(V.dev, V.qfamily, 0, &V.queue);
 
     /* Section 4.9: AMD has no D24S8, so the depth format is the device's. */
@@ -1761,7 +1948,7 @@ static int create_allocator(void)
     memset(&ai, 0, sizeof ai);
     fn.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
     fn.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
-    ai.vulkanApiVersion = VK_API_VERSION_1_3;
+    ai.vulkanApiVersion = V.is_vk13 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
     ai.physicalDevice = V.pd;
     ai.device = V.dev;
     ai.instance = V.instance;
@@ -1899,7 +2086,11 @@ static int create_layouts(void)
     lci.setLayoutCount = 1;
     lci.pSetLayouts = &V.set_layout;
     VKCHECK(vkCreatePipelineLayout(V.dev, &lci, NULL, &V.pipe_layout), "pipeline layout");
-    {
+    if (V.disable_pcache) {
+        V.pcache = VK_NULL_HANDLE;
+        fprintf(stderr, "[RHI] vulkan: pipeline cache disabled%s\n",
+                V.is_mali ? " (ARM Mali guard)" : " (RECOMP_VK_PIPELINE_CACHE=0)");
+    } else {
         size_t initial = 0;
         void *data = pcache_load(&initial);
         VkResult r;
@@ -2233,9 +2424,12 @@ static int v_device_create(const RhiDeviceDesc *dd)
         return -1;
     if (create_dummies() != 0)
         return -1;
-    fprintf(stderr, "[RHI] vulkan: %s, Vulkan %u.%u, present mode %s%s, depth %s%s\n",
+    fprintf(stderr, "[RHI] vulkan: %s, Vulkan %u.%u%s%s, present mode %s%s, depth %s%s\n",
             V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
-            VK_API_VERSION_MINOR(V.props.apiVersion), mode_name(SC.mode),
+            VK_API_VERSION_MINOR(V.props.apiVersion),
+            V.is_vk13 ? "" : " (1.2 KHR/EXT fallback)",
+            V.is_mali ? " [Mali guard]" : "",
+            mode_name(SC.mode),
             SC.mode == VK_PRESENT_MODE_FIFO_KHR ? " (blocks: the Burnout 2 throttle)" : "",
             V.depth24 == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
             V.validation ? ", validation on" : "");
@@ -2280,7 +2474,7 @@ static void v_device_destroy(void)
     vkDestroySemaphore(V.dev, V.timeline, NULL);
     if (V.occl_pool) vkDestroyQueryPool(V.dev, V.occl_pool, NULL);
     pcache_save();
-    vkDestroyPipelineCache(V.dev, V.pcache, NULL);
+    if (V.pcache) vkDestroyPipelineCache(V.dev, V.pcache, NULL);
     vkDestroyPipelineLayout(V.dev, V.pipe_layout, NULL);
     vkDestroyDescriptorSetLayout(V.dev, V.set_layout, NULL);
     vmaDestroyAllocator(V.vma);
@@ -2687,7 +2881,7 @@ static RhiImage *v_image_create(const RhiImageDesc *d, const RhiSubresourceData 
         free(img);
         return NULL;
     }
-    if (!target && V.rendering) {
+    if (!target && V.rendering && !V.is_mali) {
         VkCommandBuffer ucb = upload_cmd();
         layout_barrier(ucb, img->image, img->aspect, VK_IMAGE_LAYOUT_UNDEFINED, img->steady);
         img->layout = img->steady;
@@ -2827,7 +3021,7 @@ static void v_image_update(RhiImage *img, uint32_t sub, const RhiBox *box,
      * whenever f->cmd has not yet touched `img` this frame. Avoids calling
      * end_rendering() mid-pass and prevents 1080p GMEM store+reloads on
      * tile-based GPUs (Adreno 650). */
-    if (V.rendering && img->cmd_gen != V.cmd_gen &&
+    if (V.rendering && !V.is_mali && img->cmd_gen != V.cmd_gen &&
         img->steady == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         VkCommandBuffer ucb = upload_cmd();
         layout_barrier(ucb, img->image, img->aspect, img->layout,

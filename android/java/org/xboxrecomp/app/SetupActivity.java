@@ -1,6 +1,7 @@
 package org.xboxrecomp.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -11,11 +12,13 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -306,6 +309,99 @@ public class SetupActivity extends Activity {
         blp.setMargins(dp(6), dp(4), dp(6), dp(4));
         box.addView(backupBtn, blp);
 
+        TextView netHdr = Theme.text(this, "SYSTEM LINK & XLINK KAI", 13, Theme.GREEN, true);
+        netHdr.setPadding(dp(6), dp(18), dp(6), dp(6));
+        netHdr.setGravity(Gravity.START);
+        box.addView(netHdr, wide());
+
+        Map<String, String> netEnv = readEnvFile(new File(own, "recomp_env.txt"));
+        String curSl = normalizeSyslinkMode(netEnv.get("RECOMP_SYSLINK"));
+        View slModeBtn = button("System Link Mode: " + syslinkModeLabel(curSl),
+                                "Cycles Off / Host / Join / UDP Bridge (XLink Kai)",
+                                null);
+        TextView slModeTitle = (TextView) ((LinearLayout) slModeBtn).getChildAt(0);
+        slModeBtn.setOnClickListener(v -> {
+            File envFile = new File(own, "recomp_env.txt");
+            Map<String, String> env = readEnvFile(envFile);
+            String cur = normalizeSyslinkMode(env.get("RECOMP_SYSLINK"));
+            String next = "off".equals(cur) ? "host"
+                        : "host".equals(cur) ? "join"
+                        : "join".equals(cur) ? "udp" : "off";
+            if ("off".equals(next)) {
+                env.remove("RECOMP_SYSLINK");
+            } else {
+                env.put("RECOMP_SYSLINK", next);
+                String h = env.get("RECOMP_SYSLINK_HOST");
+                if ("udp".equals(next) && h != null && !h.isEmpty())
+                    env.put("RECOMP_SYSLINK_REMOTE", h);
+            }
+            saveEnvMap(envFile, env);
+            slModeTitle.setText("System Link Mode: " + syslinkModeLabel(next));
+        });
+        LinearLayout.LayoutParams sllp = wide();
+        sllp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(slModeBtn, sllp);
+
+        String curHost = netEnv.get("RECOMP_SYSLINK_HOST");
+        if ((curHost == null || curHost.isEmpty()) && "udp".equals(curSl))
+            curHost = netEnv.get("RECOMP_SYSLINK_REMOTE");
+        View slHostBtn = button("System Link Host / Bridge IP: " + (curHost == null || curHost.isEmpty() ? "Not set" : curHost),
+                                "Peer IP or host:port for Join / XLink Kai UDP bridge",
+                                null);
+        TextView slHostTitle = (TextView) ((LinearLayout) slHostBtn).getChildAt(0);
+        slHostBtn.setOnClickListener(v -> {
+            File envFile = new File(own, "recomp_env.txt");
+            Map<String, String> env = readEnvFile(envFile);
+            String existing = env.get("RECOMP_SYSLINK_HOST");
+            if (existing == null || existing.isEmpty()) existing = env.get("RECOMP_SYSLINK_REMOTE");
+            EditText input = new EditText(this);
+            input.setSingleLine(true);
+            input.setHint("e.g. 192.168.1.20 or 192.168.1.20:9002");
+            input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+            if (existing != null) {
+                input.setText(existing);
+                input.setSelection(existing.length());
+            }
+            new AlertDialog.Builder(this)
+                .setTitle("System Link Host / Bridge IP")
+                .setView(input)
+                .setPositiveButton("Save", (d, w) -> {
+                    String val = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (val.isEmpty()) {
+                        env.remove("RECOMP_SYSLINK_HOST");
+                        env.remove("RECOMP_SYSLINK_REMOTE");
+                    } else {
+                        env.put("RECOMP_SYSLINK_HOST", val);
+                        if ("udp".equals(normalizeSyslinkMode(env.get("RECOMP_SYSLINK"))))
+                            env.put("RECOMP_SYSLINK_REMOTE", val);
+                    }
+                    saveEnvMap(envFile, env);
+                    slHostTitle.setText("System Link Host / Bridge IP: " + (val.isEmpty() ? "Not set" : val));
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+        });
+        LinearLayout.LayoutParams slhlp = wide();
+        slhlp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(slHostBtn, slhlp);
+
+        boolean curXlinkSafe = "1".equals(netEnv.get("RECOMP_XLINK_SAFE"));
+        View xlBtn = button("XLink-Safe Mode: " + (curXlinkSafe ? "ON" : "OFF"),
+                            "Retail Xbox/xemu lobby safety (bypasses non-retail restorations)",
+                            null);
+        TextView xlTitle = (TextView) ((LinearLayout) xlBtn).getChildAt(0);
+        xlBtn.setOnClickListener(v -> {
+            File envFile = new File(own, "recomp_env.txt");
+            Map<String, String> env = readEnvFile(envFile);
+            boolean next = !"1".equals(env.get("RECOMP_XLINK_SAFE"));
+            env.put("RECOMP_XLINK_SAFE", next ? "1" : "0");
+            saveEnvMap(envFile, env);
+            xlTitle.setText("XLink-Safe Mode: " + (next ? "ON" : "OFF"));
+        });
+        LinearLayout.LayoutParams xllp = wide();
+        xllp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(xlBtn, xllp);
+
         TextView ctlNote = Theme.text(
             this,
             "Controls: Press Back+Start (or L3+R3 / Back) in-game \u2192 Controls (saved per game & profile)",
@@ -337,6 +433,21 @@ public class SetupActivity extends Activity {
         if ("120".equals(cap)) return "120 FPS";
         if ("0".equals(cap)) return "Uncapped";
         return "Adaptive";
+    }
+
+    private static String normalizeSyslinkMode(String m) {
+        if (m == null) return "off";
+        String s = m.trim().toLowerCase(Locale.US);
+        if ("host".equals(s) || "join".equals(s) || "udp".equals(s))
+            return s;
+        return "off";
+    }
+
+    private static String syslinkModeLabel(String mode) {
+        if ("host".equals(mode)) return "Host";
+        if ("join".equals(mode)) return "Join";
+        if ("udp".equals(mode)) return "UDP Bridge (XLink)";
+        return "Off";
     }
 
     private View fovSlider(String label, String prefKey, int minVal, int maxVal) {

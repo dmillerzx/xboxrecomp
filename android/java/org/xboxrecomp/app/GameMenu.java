@@ -1,15 +1,18 @@
 package org.xboxrecomp.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -48,6 +51,8 @@ final class GameMenu {
     private static final String[] CAP_NAMES = { "Adaptive", "60 fps", "30 fps", "Off" };
     private static final String[] TOUCH = { "auto", "on", "off" };
     private static final String[] TOUCH_NAMES = { "Automatic", "On", "Off" };
+    private static final String[] SYSLINK = { "off", "host", "join", "udp" };
+    private static final String[] SYSLINK_NAMES = { "Off", "Host", "Join", "UDP Bridge (XLink)" };
 
     private static final String[] PORTS = { "0", "1", "2", "3" };
     private static final String[] PORT_NAMES = { "Player 1", "Player 2", "Player 3", "Player 4" };
@@ -515,8 +520,68 @@ final class GameMenu {
         sliderRow(list, "Opacity", "touch_opacity", 10, 100);
         sliderRow(list, "Size", "touch_scale", 50, 200);
 
+        list.addView(section("System Link (requires restart)"));
+        choiceRow(list, "Mode", "Host/Join UDP relay or XLink Kai UDP bridge",
+                  "syslink", SYSLINK, SYSLINK_NAMES);
+        String curHost = values.get("syslink_host");
+        TextView hostVal = valueText(curHost == null || curHost.isEmpty() ? "Not set" : curHost);
+        View hostRow = row("Host / Bridge IP", "Target peer IP or host:port (Join / UDP Bridge)", hostVal);
+        hostRow.setOnClickListener(v -> promptText(
+            "System Link Host / Bridge IP",
+            "Enter IP or host:port (e.g. 192.168.1.20 or 192.168.1.20:9002)",
+            values.get("syslink_host"),
+            false,
+            newVal -> {
+                String clean = newVal.trim();
+                values.put("syslink_host", clean);
+                hostVal.setText(clean.isEmpty() ? "Not set" : clean);
+                host.set("syslink_host", clean);
+            }));
+        list.addView(hostRow);
+
+        String curPort = values.get("syslink_port");
+        if (curPort == null || curPort.isEmpty()) curPort = "27610";
+        TextView portVal = valueText(curPort);
+        View portRow = row("UDP Port", "Default 27610 (Host listen & Join target)", portVal);
+        portRow.setOnClickListener(v -> promptText(
+            "System Link UDP Port",
+            "Port number (1-65535, default 27610)",
+            values.get("syslink_port"),
+            true,
+            newVal -> {
+                int p = clampInt(parseInt(newVal.trim(), 27610), 1, 65535);
+                String ps = String.valueOf(p);
+                values.put("syslink_port", ps);
+                portVal.setText(ps);
+                host.set("syslink_port", ps);
+            }));
+        list.addView(portRow);
+
+        toggleRow(list, "XLink-Safe Mode", "Retail Xbox/xemu lobby safety (disables non-retail mods)",
+                  "xlink_safe");
+
         panel.addView(button("Back", v -> showMain()));
         first.requestFocus();
+    }
+
+    private interface TextCallback { void onText(String value); }
+
+    private void promptText(String title, String hint, String current, boolean numeric, TextCallback cb) {
+        final EditText input = new EditText(activity);
+        input.setSingleLine(true);
+        input.setHint(hint);
+        input.setInputType(numeric ? InputType.TYPE_CLASS_NUMBER
+                                   : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        if (current != null && !current.isEmpty()) {
+            input.setText(current);
+            input.setSelection(current.length());
+        }
+        new AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setView(input)
+            .setPositiveButton("Save", (d, w) -> cb.onText(input.getText() != null ? input.getText().toString() : ""))
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     // ---- rows ----

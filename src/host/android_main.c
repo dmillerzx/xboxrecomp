@@ -170,23 +170,92 @@ Java_org_xboxrecomp_app_RecompActivity_nativeMenu(JNIEnv *env, jclass cls, jbool
     fprintf(stderr, "[ANDROID] menu %s\n", open ? "open: the title is held" : "closed");
 }
 
+static void android_update_env_file(const char *key, const char *val)
+{
+    const char *files = getenv("RECOMP_FILES_DIR");
+    char path[1024], line[1024];
+    char *keys[128], *vals[128];
+    int n = 0, i, found = 0;
+    FILE *f;
+
+    if (!files || !*files || !key || !*key)
+        return;
+    snprintf(path, sizeof path, "%s/recomp_env.txt", files);
+    if ((f = fopen(path, "r")) != NULL) {
+        while (fgets(line, sizeof line, f) && n < 126) {
+            char *s = trim(line), *eq;
+            if (!*s || *s == '#' || !(eq = strchr(s, '=')))
+                continue;
+            *eq = '\0';
+            keys[n] = strdup(trim(s));
+            vals[n] = strdup(trim(eq + 1));
+            if (keys[n] && vals[n])
+                n++;
+        }
+        fclose(f);
+    }
+    for (i = 0; i < n; i++) {
+        if (strcmp(keys[i], key) == 0) {
+            free(vals[i]);
+            vals[i] = val ? strdup(val) : NULL;
+            found = 1;
+            break;
+        }
+    }
+    if (!found && val && *val && n < 128) {
+        keys[n] = strdup(key);
+        vals[n] = strdup(val);
+        if (keys[n] && vals[n])
+            n++;
+    }
+    if ((f = fopen(path, "w")) != NULL) {
+        for (i = 0; i < n; i++) {
+            if (vals[i] && *vals[i])
+                fprintf(f, "%s=%s\n", keys[i], vals[i]);
+        }
+        fclose(f);
+    }
+    for (i = 0; i < n; i++) {
+        free(keys[i]);
+        free(vals[i]);
+    }
+}
+
 /* key=value;key=value..., what the menu shows. */
 JNIEXPORT jstring JNICALL
 Java_org_xboxrecomp_app_RecompActivity_nativeSettings(JNIEnv *env, jclass cls)
 {
-    char path[1024], ctl[512], out[1024];
+    char path[1024], ctl[512], out[1536];
     RecompSettings st;
+    const char *sl_mode, *sl_host;
+    int sl_port, xl_safe;
 
     (void)cls;
     recomp_settings_defaults(&st);
     settings_file(path, sizeof path, &st);
     recomp_controls_format_settings(ctl, sizeof ctl);
+    sl_mode = getenv("RECOMP_SYSLINK");
+    if (!sl_mode || !*sl_mode)
+        sl_mode = st.syslink[0] ? st.syslink : "off";
+    sl_host = getenv("RECOMP_SYSLINK_HOST");
+    if ((!sl_host || !*sl_host) && strcmp(sl_mode, "udp") == 0)
+        sl_host = getenv("RECOMP_SYSLINK_REMOTE");
+    if (!sl_host || !*sl_host)
+        sl_host = st.syslink_host;
+    sl_port = getenv("RECOMP_SYSLINK_PORT") && *getenv("RECOMP_SYSLINK_PORT")
+              ? atoi(getenv("RECOMP_SYSLINK_PORT"))
+              : (st.syslink_port > 0 ? st.syslink_port : RECOMP_SYSLINK_DEFAULT_PORT);
+    if (sl_port < 1 || sl_port > 65535)
+        sl_port = RECOMP_SYSLINK_DEFAULT_PORT;
+    xl_safe = recomp_config_bool("RECOMP_XLINK_SAFE", "xlink_safe", 0);
     snprintf(out, sizeof out,
              "fps_overlay=%d;frame_cap=%s;touch_controls=%s;touch_opacity=%.2f;"
-             "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;%s",
+             "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;"
+             "syslink=%s;syslink_host=%s;syslink_port=%d;xlink_safe=%d;%s",
              hle_fps_overlay(), hle_frame_cap(), recomp_touch_mode(),
              (double)recomp_touch_opacity(), (double)recomp_touch_scale(),
-             st.widescreen, st.resolution_scale, ctl);
+             st.widescreen, st.resolution_scale,
+             sl_mode, sl_host ? sl_host : "", sl_port, xl_safe, ctl);
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -227,6 +296,47 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
         recomp_settings_set_widescreen(&st, atoi(value) ? 1 : 0);
     } else if (!strcmp(key, "resolution_scale")) {
         st.resolution_scale = atoi(value) < 1 ? 1 : atoi(value) > 4 ? 4 : atoi(value);
+    } else if (!strcmp(key, "syslink")) {
+        snprintf(st.syslink, sizeof st.syslink, "%s", value);
+        if (!strcmp(value, "off") || !*value) {
+            unsetenv("RECOMP_SYSLINK");
+            android_update_env_file("RECOMP_SYSLINK", NULL);
+        } else {
+            setenv("RECOMP_SYSLINK", value, 1);
+            android_update_env_file("RECOMP_SYSLINK", value);
+            if (!strcmp(value, "udp") && st.syslink_host[0]) {
+                setenv("RECOMP_SYSLINK_REMOTE", st.syslink_host, 1);
+                android_update_env_file("RECOMP_SYSLINK_REMOTE", st.syslink_host);
+            }
+        }
+    } else if (!strcmp(key, "syslink_host")) {
+        snprintf(st.syslink_host, sizeof st.syslink_host, "%s", value);
+        if (*value) {
+            setenv("RECOMP_SYSLINK_HOST", value, 1);
+            android_update_env_file("RECOMP_SYSLINK_HOST", value);
+            if (!strcmp(st.syslink, "udp") || (getenv("RECOMP_SYSLINK") && !strcmp(getenv("RECOMP_SYSLINK"), "udp"))) {
+                setenv("RECOMP_SYSLINK_REMOTE", value, 1);
+                android_update_env_file("RECOMP_SYSLINK_REMOTE", value);
+            }
+        } else {
+            unsetenv("RECOMP_SYSLINK_HOST");
+            unsetenv("RECOMP_SYSLINK_REMOTE");
+            android_update_env_file("RECOMP_SYSLINK_HOST", NULL);
+            android_update_env_file("RECOMP_SYSLINK_REMOTE", NULL);
+        }
+    } else if (!strcmp(key, "syslink_port")) {
+        int p = atoi(value);
+        char pbuf[16];
+        if (p < 1 || p > 65535)
+            p = RECOMP_SYSLINK_DEFAULT_PORT;
+        st.syslink_port = p;
+        snprintf(pbuf, sizeof pbuf, "%d", p);
+        setenv("RECOMP_SYSLINK_PORT", pbuf, 1);
+        android_update_env_file("RECOMP_SYSLINK_PORT", pbuf);
+    } else if (!strcmp(key, "xlink_safe")) {
+        const char *v = atoi(value) ? "1" : "0";
+        setenv("RECOMP_XLINK_SAFE", v, 1);
+        android_update_env_file("RECOMP_XLINK_SAFE", v);
     }
     /* The title is held while the menu is open: its frame is presented
      * again with the change, so it is seen behind the menu as it is made. */
