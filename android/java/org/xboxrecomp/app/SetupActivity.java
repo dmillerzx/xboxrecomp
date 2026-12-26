@@ -22,6 +22,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -30,10 +31,19 @@ import java.io.InputStreamReader;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+import org.json.JSONObject;
 
 /*
  * The app's first screen: which copy of the game to build from. The APK
@@ -70,11 +80,12 @@ public class SetupActivity extends Activity {
     static final String KEY_TSFP_FOV = "tsfp_fov";
     static final String KEY_TSFP_WFOV = "tsfp_wfov";
     private static final int MAX_DEPTH = 4;
-    private static final int PICK_FOLDER = 1, PICK_IMAGE = 2;
+    private static final int PICK_FOLDER = 1, PICK_IMAGE = 2, PICK_DRIVER_ZIP = 3;
 
     private LinearLayout found;
-    private TextView foundTitle, message;
+    private TextView foundTitle, message, pickerStatus, activeDriverTitle;
     private View folderButton, imageButton, accessButton;
+    private File collectionOwnDir;
     private volatile int scanGeneration;
 
     @Override
@@ -112,6 +123,8 @@ public class SetupActivity extends Activity {
         if (!hasTs2 && !hasTsfp)
             return false;
 
+        collectionOwnDir = own;
+
         ScrollView scroll = new ScrollView(this);
         scroll.setBackground(Theme.background());
         scroll.setFillViewport(true);
@@ -125,8 +138,15 @@ public class SetupActivity extends Activity {
         box.addView(Theme.text(this, getApplicationInfo().loadLabel(getPackageManager()).toString(),
                                28, Theme.TEXT, true));
         TextView sub = Theme.text(this, "Select a title to play", 16, Theme.GREEN, false);
-        sub.setPadding(0, dp(8), 0, dp(22));
+        sub.setPadding(0, dp(8), 0, dp(14));
         box.addView(sub);
+
+        pickerStatus = Theme.text(this, "", 13, Theme.WARN, false);
+        pickerStatus.setPadding(dp(6), dp(4), dp(6), dp(12));
+        pickerStatus.setGravity(Gravity.START);
+        pickerStatus.setVisibility(View.GONE);
+        box.addView(pickerStatus, wide());
+        showLastLaunchError(own);
 
         View firstBtn = null;
         if (hasTs2) {
@@ -256,6 +276,35 @@ public class SetupActivity extends Activity {
             box.addView(fovSlider("TSFP World FOV", KEY_TSFP_FOV, 45, 120), sliderLp());
             box.addView(fovSlider("TSFP Weapon FOV", KEY_TSFP_WFOV, 30, 90), sliderLp());
         }
+
+        TextView drvHdr = Theme.text(this, "GPU DRIVER & SAVES", 13, Theme.GREEN, true);
+        drvHdr.setPadding(dp(6), dp(18), dp(6), dp(6));
+        drvHdr.setGravity(Gravity.START);
+        box.addView(drvHdr, wide());
+
+        String curDrv = currentAdrenoDriver(own);
+        View drvCycleBtn = button("Active GPU Driver: " + driverDisplayLabel(curDrv),
+                                  "Cycles installed drivers in files/gpu_driver/ or System Default",
+                                  null);
+        activeDriverTitle = (TextView) ((LinearLayout) drvCycleBtn).getChildAt(0);
+        drvCycleBtn.setOnClickListener(v -> cycleAdrenoDriver(own));
+        LinearLayout.LayoutParams dclp = wide();
+        dclp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(drvCycleBtn, dclp);
+
+        View drvImportBtn = button("Import Turnip / GPU Driver (.zip)",
+                                   "Pick an AdrenoTools Vulkan driver .zip (reads meta.json libraryName)",
+                                   v -> pickDriverZip());
+        LinearLayout.LayoutParams dilp = wide();
+        dilp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(drvImportBtn, dilp);
+
+        View backupBtn = button("Backup Saves (TS2 + TSFP)",
+                                "Exports UDATA, 100% test saves & controls to save_backups/ (and Downloads)",
+                                v -> backupSaves(own));
+        LinearLayout.LayoutParams blp = wide();
+        blp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(backupBtn, blp);
 
         TextView ctlNote = Theme.text(
             this,
@@ -435,6 +484,7 @@ public class SetupActivity extends Activity {
     }
 
     private void launchRecomp(File own, String titleId, String gameDir, String titleLib) {
+        new File(own, "last_launch_error.txt").delete();
         writeEnvSettings(own, titleId);
         boolean unlockOn = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_UNLOCK_ALL, true);
         Intent i = new Intent(this, RecompActivity.class);
@@ -453,8 +503,251 @@ public class SetupActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (collectionOwnDir != null)
+            showLastLaunchError(collectionOwnDir);
         if (found != null)
             refresh();                                    // back from the access screen
+    }
+
+    // ---- GPU driver importer, save backup & launch diagnostics ----
+
+    private void showPickerStatus(String msg, boolean isError) {
+        if (pickerStatus == null)
+            return;
+        pickerStatus.setTextColor(isError ? Theme.WARN : Theme.GREEN);
+        pickerStatus.setText(msg);
+        pickerStatus.setVisibility(msg == null || msg.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void showLastLaunchError(File own) {
+        File errFile = new File(own, "last_launch_error.txt");
+        if (!errFile.isFile())
+            return;
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(errFile), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+            }
+            String text = sb.toString().trim();
+            if (!text.isEmpty())
+                showPickerStatus("Last launch failed: " + text, true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String driverDisplayLabel(String name) {
+        return (name == null || name.isEmpty()) ? "System Default" : name;
+    }
+
+    private static String currentAdrenoDriver(File own) {
+        Map<String, String> env = readEnvFile(new File(own, "recomp_env.txt"));
+        String v = env.get("RECOMP_ADRENO_DRIVER");
+        return v == null ? "" : v.trim();
+    }
+
+    private static void saveEnvMap(File envFile, Map<String, String> env) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : env.entrySet()) {
+            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        try (FileOutputStream fos = new FileOutputStream(envFile, false)) {
+            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void setActiveAdrenoDriver(File own, String driverName) {
+        File envFile = new File(own, "recomp_env.txt");
+        Map<String, String> env = readEnvFile(envFile);
+        if (driverName == null || driverName.isEmpty())
+            env.remove("RECOMP_ADRENO_DRIVER");
+        else
+            env.put("RECOMP_ADRENO_DRIVER", driverName);
+        saveEnvMap(envFile, env);
+        if (activeDriverTitle != null)
+            activeDriverTitle.setText("Active GPU Driver: " + driverDisplayLabel(driverName));
+    }
+
+    private void cycleAdrenoDriver(File own) {
+        File drvDir = new File(own, "gpu_driver");
+        List<String> choices = new ArrayList<>();
+        choices.add(""); // System Default
+        File[] kids = drvDir.listFiles();
+        if (kids != null) {
+            List<String> sos = new ArrayList<>();
+            for (File k : kids) {
+                if (k.isFile() && k.getName().toLowerCase(Locale.US).endsWith(".so"))
+                    sos.add(k.getName());
+            }
+            Collections.sort(sos);
+            choices.addAll(sos);
+        }
+        String cur = currentAdrenoDriver(own);
+        int idx = choices.indexOf(cur);
+        String next = choices.get((idx + 1) % choices.size());
+        setActiveAdrenoDriver(own, next);
+        showPickerStatus("GPU driver set to " + driverDisplayLabel(next), false);
+    }
+
+    private void pickDriverZip() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "application/zip", "application/octet-stream", "*/*" });
+        try {
+            startActivityForResult(i, PICK_DRIVER_ZIP);
+        } catch (Exception e) {
+            showPickerStatus("No file picker available to select a driver .zip.", true);
+        }
+    }
+
+    private void importDriverZipUri(File own, Uri uri) {
+        showPickerStatus("Importing GPU driver package...", false);
+        new Thread(() -> {
+            String err = null;
+            String installedName = null;
+            try {
+                String metaLibName = null;
+                Map<String, byte[]> soBlobs = new LinkedHashMap<>();
+                try (InputStream is = getContentResolver().openInputStream(uri)) {
+                    if (is == null)
+                        throw new Exception("Unable to open selected .zip");
+                    try (ZipInputStream zis = new ZipInputStream(is)) {
+                        ZipEntry entry;
+                        byte[] buf = new byte[65536];
+                        while ((entry = zis.getNextEntry()) != null) {
+                            if (entry.isDirectory())
+                                continue;
+                            String rawName = entry.getName().replace('\\', '/');
+                            if (rawName.contains(".."))
+                                continue;
+                            String base = new File(rawName).getName();
+                            if ("meta.json".equalsIgnoreCase(base)) {
+                                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                int n;
+                                while ((n = zis.read(buf)) > 0 && bos.size() < 262144)
+                                    bos.write(buf, 0, n);
+                                JSONObject obj = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                                String ln = obj.optString("libraryName", "").trim();
+                                if (!ln.isEmpty() && !ln.contains("/") && !ln.contains("\\") && !ln.contains(".."))
+                                    metaLibName = ln;
+                            } else if (base.toLowerCase(Locale.US).endsWith(".so")) {
+                                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                int n;
+                                while ((n = zis.read(buf)) > 0)
+                                    bos.write(buf, 0, n);
+                                soBlobs.put(base, bos.toByteArray());
+                            }
+                        }
+                    }
+                }
+                if (soBlobs.isEmpty())
+                    throw new Exception("No .so Vulkan driver library found inside .zip");
+                String chosen = (metaLibName != null && soBlobs.containsKey(metaLibName))
+                    ? metaLibName : soBlobs.keySet().iterator().next();
+                File drvDir = new File(own, "gpu_driver");
+                drvDir.mkdirs();
+                File outFile = new File(drvDir, chosen);
+                try (FileOutputStream fos = new FileOutputStream(outFile, false)) {
+                    fos.write(soBlobs.get(chosen));
+                }
+                installedName = chosen;
+            } catch (Exception e) {
+                err = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            final String fErr = err;
+            final String fName = installedName;
+            runOnUiThread(() -> {
+                if (fErr != null) {
+                    showPickerStatus("Driver import failed: " + fErr, true);
+                } else {
+                    setActiveAdrenoDriver(own, fName);
+                    showPickerStatus("Imported & activated GPU driver: " + fName, false);
+                }
+            });
+        }, "import-driver").start();
+    }
+
+    private void backupSaves(File own) {
+        showPickerStatus("Backing up TS2 & TSFP saves...", false);
+        new Thread(() -> {
+            String err = null;
+            String summary = null;
+            try {
+                String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                String zipName = "ts_saves_" + stamp + ".zip";
+                File backupDir = new File(own, "save_backups");
+                backupDir.mkdirs();
+                File outZip = new File(backupDir, zipName);
+                int[] count = { 0 };
+                try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(outZip))) {
+                    addDirToZip(new File(own, "hdd/UDATA/4553000a"), "hdd/UDATA/4553000a", zos, count);
+                    addDirToZip(new File(own, "hdd/UDATA/45410066"), "hdd/UDATA/45410066", zos, count);
+                    addDirToZip(new File(own, "user/test_saves_100pct"), "user/test_saves_100pct", zos, count);
+                    addDirToZip(new File(own, "user/controls"), "user/controls", zos, count);
+                }
+                if (count[0] == 0) {
+                    outZip.delete();
+                    throw new Exception("No save or control files found yet.");
+                }
+                String mirrorNote = "";
+                if (haveAccess()) {
+                    File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dlDir != null && (dlDir.isDirectory() || dlDir.mkdirs())) {
+                        File mirror = new File(dlDir, zipName);
+                        copyFile(outZip, mirror);
+                        mirrorNote = " + Downloads/" + zipName;
+                    }
+                }
+                summary = "Backed up " + count[0] + " files to save_backups/" + zipName + mirrorNote;
+            } catch (Exception e) {
+                err = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            final String fErr = err;
+            final String fSummary = summary;
+            runOnUiThread(() -> {
+                if (fErr != null) showPickerStatus("Save backup failed: " + fErr, true);
+                else showPickerStatus(fSummary, false);
+            });
+        }, "backup-saves").start();
+    }
+
+    private static void addDirToZip(File dir, String prefix, ZipOutputStream zos, int[] count) throws Exception {
+        if (!dir.isDirectory())
+            return;
+        File[] kids = dir.listFiles();
+        if (kids == null)
+            return;
+        Arrays.sort(kids);
+        byte[] buf = new byte[65536];
+        for (File k : kids) {
+            String rel = prefix + "/" + k.getName();
+            if (k.isDirectory()) {
+                addDirToZip(k, rel, zos, count);
+            } else if (k.isFile()) {
+                zos.putNextEntry(new ZipEntry(rel));
+                try (FileInputStream fis = new FileInputStream(k)) {
+                    int n;
+                    while ((n = fis.read(buf)) > 0)
+                        zos.write(buf, 0, n);
+                }
+                zos.closeEntry();
+                count[0]++;
+            }
+        }
+    }
+
+    private static void copyFile(File src, File dst) throws Exception {
+        byte[] buf = new byte[65536];
+        try (FileInputStream fis = new FileInputStream(src);
+             FileOutputStream fos = new FileOutputStream(dst, false)) {
+            int n;
+            while ((n = fis.read(buf)) > 0)
+                fos.write(buf, 0, n);
+        }
     }
 
     // ---- the screen ----
@@ -600,6 +893,11 @@ public class SetupActivity extends Activity {
         if (result != RESULT_OK || data == null || data.getData() == null)
             return;
         Uri uri = data.getData();
+        if (request == PICK_DRIVER_ZIP) {
+            if (collectionOwnDir != null)
+                importDriverZipUri(collectionOwnDir, uri);
+            return;
+        }
         String path = request == PICK_FOLDER ? treePath(uri) : documentPath(uri);
         if (path == null) {
             say("That place does not give the app a file path. In the picker, choose it from "

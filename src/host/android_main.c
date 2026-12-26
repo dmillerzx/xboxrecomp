@@ -281,6 +281,7 @@ int SDL_main(int argc, char *argv[])
         return 1;
     }
     mkdir(files, 0770);
+    setenv("RECOMP_FILES_DIR", files, 1);
     start_output(files);
     fprintf(stderr, "[ANDROID] files folder %s\n", files);
     read_switches(files);

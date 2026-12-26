@@ -24,7 +24,33 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#define RECOMP_SPLIT_TITLE_ABI_VERSION 1u
+
+static void write_launch_error(const char *msg)
+{
+    const char *files = getenv("RECOMP_FILES_DIR");
+    char path[1024];
+    FILE *f;
+
+    if (files && *files)
+        snprintf(path, sizeof path, "%s/last_launch_error.txt", files);
+    else
+        snprintf(path, sizeof path, "last_launch_error.txt");
+
+    if (!msg || !*msg) {
+        unlink(path);
+        return;
+    }
+    f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fclose(f);
+    }
+}
 
 typedef void (*recomp_func_t)(void);
 
@@ -85,10 +111,34 @@ int (*android_title_load(const char *path))(int, char **)
     void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     int i, bound = 0, missing = 0;
     int (*title_main)(int, char **);
+    uint32_t (*title_abi_fn)(void);
+    char errbuf[512];
 
     if (!h) {
-        fprintf(stderr, "[TITLE] cannot load %s: %s\n", path, dlerror());
+        const char *dle = dlerror();
+        snprintf(errbuf, sizeof errbuf,
+                 "Cannot load title library (%s): %s. Verify libts2.so/libtsfp.so was deployed for this APK.",
+                 path, dle ? dle : "unknown dlopen error");
+        fprintf(stderr, "[TITLE] %s\n", errbuf);
+        write_launch_error(errbuf);
         return NULL;
+    }
+    title_abi_fn = (uint32_t (*)(void))dlsym(h, "recomp_title_abi_version");
+    if (title_abi_fn) {
+        uint32_t abi = title_abi_fn();
+        if (abi != RECOMP_SPLIT_TITLE_ABI_VERSION) {
+            snprintf(errbuf, sizeof errbuf,
+                     "Title library ABI mismatch in %s: found ABI v%u, runtime expects ABI v%u. Rebuild libts2.so/libtsfp.so to match this APK.",
+                     path, abi, RECOMP_SPLIT_TITLE_ABI_VERSION);
+            fprintf(stderr, "[TITLE] %s\n", errbuf);
+            write_launch_error(errbuf);
+            dlclose(h);
+            return NULL;
+        }
+        fprintf(stderr, "[TITLE] %s: ABI v%u verified\n", path, abi);
+    } else {
+        fprintf(stderr, "[TITLE] %s: legacy title library (no recomp_title_abi_version symbol; rebuild recommended)\n",
+                path);
     }
     g_title = h;
     /* dlsym on the handle looks in the title library first, so a name the
@@ -111,10 +161,16 @@ int (*android_title_load(const char *path))(int, char **)
     fprintf(stderr, "[TITLE] %s: %d of %d engine slots bound (%d the title does not define); "
             "lookup %s, manual lookup %s\n", path, bound, g_slot_count, missing,
             g_lookup ? "bound" : "MISSING", g_lookup_manual ? "bound" : "MISSING");
-    if (!title_main || !g_lookup)
-        fprintf(stderr, "[TITLE] %s has no %s: not a title library\n", path,
-                !title_main ? "recomp_title_main" : "recomp_lookup");
-    return g_lookup ? title_main : NULL;
+    if (!title_main || !g_lookup) {
+        snprintf(errbuf, sizeof errbuf,
+                 "Invalid title library %s: missing %s symbol.",
+                 path, !title_main ? "recomp_title_main" : "recomp_lookup");
+        fprintf(stderr, "[TITLE] %s\n", errbuf);
+        write_launch_error(errbuf);
+        return NULL;
+    }
+    write_launch_error(NULL);
+    return title_main;
 }
 
 #endif
