@@ -543,6 +543,16 @@ static int      g_2d_anchor = XBOX_D3D8_2D_CENTRE;
  * weapon viewfinders) must not be squeezed or shifted by 16:9 2D placement. */
 static BOOL     g_rect_screencopy_seen;
 static BOOL     g_scene_cleared_this_frame;
+/* Side-by-side splitscreen (2P vertical / 4P quad): when a frame draws 3D
+ * geometry into distinct left- and right-half viewports on the backbuffer,
+ * full-screen 2D squeezing pulls each player's crosshair/HUD inward away
+ * from their 3D viewport centre and offsets splitscreen scissors. Disable
+ * full-screen 2D squeeze for those frames so per-quadrant HUDs stay aligned
+ * with their 3D viewports. */
+static BOOL     g_frame_3d_left_vp;
+static BOOL     g_frame_3d_right_vp;
+static BOOL     g_frame_hsplit_3d;
+static BOOL     g_prev_frame_hsplit_3d;
 static struct {
     RhiImage     *img;
     RhiView      *srv;
@@ -836,6 +846,8 @@ static BOOL two_d_squeeze(float *k_out, float *cx_out)
     float k, span;
 
     if (!g_2d_squeeze || !g_device_state.height)
+        return FALSE;
+    if (g_frame_hsplit_3d || g_prev_frame_hsplit_3d)
         return FALSE;
     /* Offscreen, only in the title's own picture of the frame: what is
      * drawn there reaches the screen stretched like everything else. Pro
@@ -1637,6 +1649,10 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *self, const RECT *src, co
                   (double)g_dyn_res.qpf.QuadPart;
     }
     g_scene_cleared_this_frame = FALSE;
+    g_prev_frame_hsplit_3d = g_frame_hsplit_3d;
+    g_frame_3d_left_vp = FALSE;
+    g_frame_3d_right_vp = FALSE;
+    g_frame_hsplit_3d = FALSE;
     g_feedback.dirty = 1;
     present_resolve();
     {
@@ -3480,8 +3496,19 @@ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
     }
     if (!g_2d_screen_space) {
         /* In perspective, onto the screen: xbox_D3D8SetWideFramesAuto. */
-        if (!g_cur_rt)
+        if (!g_cur_rt) {
+            const D3DVIEWPORT8 *vp = &g_device_state.viewport;
+            UINT gw = d3d8_GetGuestWidth();
             d3d8_display_note_3d_draw();
+            if (gw && vp->Width > 0 && vp->Width <= (gw * 3u) / 5u) {
+                if (vp->X + vp->Width / 2u < gw / 2u)
+                    g_frame_3d_left_vp = TRUE;
+                else
+                    g_frame_3d_right_vp = TRUE;
+                if (g_frame_3d_left_vp && g_frame_3d_right_vp)
+                    g_frame_hsplit_3d = TRUE;
+            }
+        }
         return;
     }
     if (two_d_tag_log())
@@ -3749,6 +3776,10 @@ static HRESULT __stdcall dev_Swap(IDirect3DDevice8 *self, DWORD Flags)
                   (double)g_dyn_res.qpf.QuadPart;
     }
     g_scene_cleared_this_frame = FALSE;
+    g_prev_frame_hsplit_3d = g_frame_hsplit_3d;
+    g_frame_3d_left_vp = FALSE;
+    g_frame_3d_right_vp = FALSE;
+    g_frame_hsplit_3d = FALSE;
     g_feedback.dirty = 1;
     present_resolve();
     {

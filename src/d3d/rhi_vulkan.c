@@ -4605,6 +4605,10 @@ static void apply_dynamic_state(VkCommandBuffer cb)
     }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
+    if (x0 > (int32_t)V.area.width) x0 = (int32_t)V.area.width;
+    if (y0 > (int32_t)V.area.height) y0 = (int32_t)V.area.height;
+    if (x1 > (int32_t)V.area.width) x1 = (int32_t)V.area.width;
+    if (y1 > (int32_t)V.area.height) y1 = (int32_t)V.area.height;
     if (x1 < x0) x1 = x0;
     if (y1 < y0) y1 = y0;
     sc.offset.x = x0;
