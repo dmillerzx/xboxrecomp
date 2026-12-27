@@ -47,7 +47,7 @@
  * the polygon offset of wireframe (80),
  * EDGEANTIALIAS, BLENDCOLOR, the back-face material and two-sided lighting
  * states, point sprite and multisample states, and the
- * texture stage states ADDRESSW, BUMPENVLSCALE/LOFFSET,
+ * texture stage states ADDRESSW,
  * COLORKEYOP, COLORSIGN, COLORKEYCOLOR, COLORARG0 (its host number is
  * ALPHAKILL's, which is forwarded) and ALPHAARG0.
  */
@@ -565,6 +565,8 @@ static const struct {
     { 23, D3DTSS_BUMPENVMAT01,  TS_AS_IS },
     { 24, D3DTSS_BUMPENVMAT11,  TS_AS_IS },  /* Xbox has 11 before 10 */
     { 25, D3DTSS_BUMPENVMAT10,  TS_AS_IS },
+    { 26, D3DTSS_BUMPENVLSCALE,  TS_AS_IS },
+    { 27, D3DTSS_BUMPENVLOFFSET, TS_AS_IS },
     { 28, D3DTSS_TEXCOORDINDEX, TS_TEXCOORD },
     { 29, D3DTSS_BORDERCOLOR,   TS_AS_IS },
 };

@@ -451,6 +451,7 @@ typedef enum D3DTEXTURESTAGESTATETYPE {
     D3DTSS_MIPMAPLODBIAS = 19,
     D3DTSS_MAXMIPLEVEL  = 20,
     D3DTSS_MAXANISOTROPY = 21,
+    D3DTSS_BUMPENVLSCALE = 22,
     /* Whether the stage's texture matrix is applied at all, and to how many
      * coordinates (D3DTTFF_*). Not the PC's 24, which this enumeration
      * already uses for COLORKEYOP. */
@@ -461,6 +462,7 @@ typedef enum D3DTEXTURESTAGESTATETYPE {
     D3DTSS_COLORARG0    = 26,
     D3DTSS_ALPHAARG0    = 27,
     D3DTSS_RESULTARG    = 28,
+    D3DTSS_BUMPENVLOFFSET = 29,
 } D3DTEXTURESTAGESTATETYPE;
 
 typedef enum D3DTEXTUREOP {

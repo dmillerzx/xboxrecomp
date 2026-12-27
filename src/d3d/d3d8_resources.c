@@ -65,7 +65,7 @@ RhiFormat d3d8_to_dxgi_format(D3DFORMAT fmt)
         return RHI_FORMAT_R8G8_SNORM;
     case D3DFMT_L6V5U5:
     case D3DFMT_LIN_L6V5U5:
-        return RHI_FORMAT_R8G8_SNORM;   /* L6V5U5 sign-extended to R8G8_SNORM at upload */
+        return RHI_FORMAT_R8G8B8A8_SNORM; /* L6V5U5 expanded to R8G8B8A8_SNORM (U,V,L,1) at upload */
     case D3DFMT_V16U16:
     case D3DFMT_LIN_V16U16:
         return RHI_FORMAT_R16G16_SNORM;
@@ -457,7 +457,9 @@ UINT d3d8_upload_bpp(D3DFORMAT fmt)
     case D3DFMT_LIN_AL8:
     case D3DFMT_A8L8:
     case D3DFMT_LIN_A8L8:
-        return 32;   /* converted to BGRA */
+    case D3DFMT_L6V5U5:
+    case D3DFMT_LIN_L6V5U5:
+        return 32;   /* converted to 4-byte texels (BGRA or R8G8B8A8_SNORM) */
     default:
         return d3d8_format_bpp(fmt);
     }
@@ -602,20 +604,24 @@ void d3d8_convert_linear_pixels(D3DFORMAT fmt, UINT width, UINT height,
 
     case D3DFMT_L6V5U5:
     case D3DFMT_LIN_L6V5U5: {
-        /* L6V5U5 (16-bit signed bump): bit15-11 = U (5-bit signed),
-         * bit10-5 = L (6-bit luminance), bit4-0 = V (5-bit signed).
-         * Sign-extend V -> R and U -> G of an R8G8_SNORM texel. */
+        /* L6V5U5 (16-bit signed bump + luminance): bit15-11 = U (5-bit signed),
+         * bit10-5 = L (6-bit unsigned luminance), bit4-0 = V (5-bit signed).
+         * Expand to R8G8B8A8_SNORM matching X8L8V8U8's byte layout:
+         * V -> R (signed), U -> G (signed), L -> B (0..255 unsigned byte), A = 1. */
         for (y = 0; y < height; y++) {
             const int16_t *s = (const int16_t *)(src + (size_t)y * width * 2);
-            BYTE *d = dst + (size_t)y * width * 2;
+            BYTE *d = dst + (size_t)y * width * 4;
             for (x = 0; x < width; x++) {
                 uint16_t w = (uint16_t)s[x];
                 INT v = ((w >> 0) & 0x1F);
+                UINT l = ((w >> 5) & 0x3F);
                 INT u = ((w >> 11) & 0x1F);
                 if (v & 0x10) v -= 0x20;   /* sign-extend 5 bits */
                 if (u & 0x10) u -= 0x20;
-                d[x * 2 + 0] = (BYTE)(int8_t)(v << 3);   /* V -> R, 8-bit SNORM */
-                d[x * 2 + 1] = (BYTE)(int8_t)(u << 3);   /* U -> G, 8-bit SNORM */
+                d[x * 4 + 0] = (BYTE)(int8_t)(v << 3);         /* V -> R, 8-bit SNORM */
+                d[x * 4 + 1] = (BYTE)(int8_t)(u << 3);         /* U -> G, 8-bit SNORM */
+                d[x * 4 + 2] = (BYTE)((l << 2) | (l >> 4));    /* L -> B, 0..255 byte */
+                d[x * 4 + 3] = 0x7F;                           /* A = 1.0 in SNORM */
             }
         }
         break;

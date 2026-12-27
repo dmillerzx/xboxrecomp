@@ -716,10 +716,7 @@ static int emit_shadow_compare(char *buf, int bufsize, int *poff, int i)
 
 /* The four texture registers from the title's own texture modes, in stage
  * order (a dependent stage reads an earlier one). Each mode as xemu's
- * psh.c has it, with these differences: BUMPENVMAP and BUMPENVMAP_LUM look
- * up their own coordinates without the bump offset (the bump-environment
- * matrix is a texture stage state not forwarded yet), DOT_ZW does not
- * replace depth.
+ * psh.c has it, with the difference that DOT_ZW does not replace depth.
  * A mode at a stage the hardware does not allow it at reads zero. */
 static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
                               int bufsize, int *poff)
@@ -755,8 +752,10 @@ static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
              * offsets this stage's coordinates. A signed host format holds
              * (U, V) in .rg already; an unsigned colour's first two bytes
              * (.b, .g of a BGRA texel) are read as two's complement, as the
-             * NV2A reads them. The _LUM variant's luminance scale is not
-             * applied: BUMPENVLSCALE and LOFFSET are not forwarded. */
+             * NV2A reads them. The _LUM variant also modulates RGB (leaving
+             * alpha untouched) by saturate(BUMPENVLSCALE * L + BUMPENVLOFFSET),
+             * where L is byte 2 (unsigned 0..1): .b for SNORM bump formats
+             * (X8L8V8U8 / L6V5U5), or .r for unsigned BGRA formats. */
             if (i == 0) {
                 EMIT("    r_t%d = tex%d.Sample(samp%d, input.tc%d.xy / qdiv(input.tc%d.w)"
                      " * tex_scale[%d].xy);\n", i, i, i, i, i, i);
@@ -769,6 +768,12 @@ static int emit_xbox_textures(const NV2ACombinerState *state, char *buf,
                  " dot(bump_mat[%d].yw, duv));\n", i, i);
             EMIT("        r_t%d = tex%d.Sample(samp%d, (input.tc%d.xy / qdiv(input.tc%d.w)"
                  " + off) * tex_scale[%d].xy);\n", i, i, i, i, i, i);
+            if (m == XTM_BUMPENVMAP_LUM) {
+                EMIT("        float lum = bump_signed[%d] != 0 ? bump_u8(r_t%d.b) : r_t%d.r;\n",
+                     i, in, in);
+                EMIT("        r_t%d.rgb *= saturate(bump_lum[%d].x * lum + bump_lum[%d].y);\n",
+                     i, i, i);
+            }
             EMIT("    }\n");
             break;
         case XTM_PROJECT3D:
@@ -899,11 +904,17 @@ int d3d8_combiners_generate_hlsl(const NV2ACombinerState *state,
     EMIT("    uint4  fog_src;\n");        /* x: NV2A_FOG_SRC_*, y: range fog */
     EMIT("    float4 bump_mat[4];\n");     /* per stage: BUMPENVMAT00, 01, 10, 11 */
     EMIT("    uint4  bump_signed;\n");     /* per stage: the bump source is SNORM */
+    EMIT("    float4 bump_lum[4];\n");     /* per stage: x = LSCALE, y = LOFFSET */
     EMIT("};\n\n");
     /* An unsigned texel's bytes read as a bump source: two's complement. */
     EMIT("float2 bump_s8(float2 u) {\n");
     EMIT("    float2 b = round(saturate(u) * 255.0);\n");
     EMIT("    return (b >= 128.0 ? b - 256.0 : b) / 127.0;\n");
+    EMIT("}\n");
+    /* An SNORM-sampled unsigned byte (L in X8L8V8U8 / L6V5U5) back to 0..1. */
+    EMIT("float bump_u8(float s) {\n");
+    EMIT("    float b = round(clamp(s, -1.0, 1.0) * 127.0);\n");
+    EMIT("    return (b < 0.0 ? b + 256.0 : b) / 255.0;\n");
     EMIT("}\n\n");
 
     /* ---- Input structure ----
@@ -1733,6 +1744,7 @@ BOOL d3d8_combiners_prepare_draw(void)
                 cb->alpha_only[i] = format == D3DFMT_A8 || format == D3DFMT_LIN_A8;
                 /* Bump-environment stages: see NV2APSConstants.bump_mat. */
                 memset(cb->bump_mat[i], 0, sizeof cb->bump_mat[i]);
+                memset(cb->bump_lum[i], 0, sizeof cb->bump_lum[i]);
                 cb->bump_signed[i] = 0;
                 if (i > 0 && (g_combiner_state.xmode[i] == XTM_BUMPENVMAP ||
                               g_combiner_state.xmode[i] == XTM_BUMPENVMAP_LUM)) {
@@ -1744,6 +1756,10 @@ BOOL d3d8_combiners_prepare_draw(void)
                         memcpy(&cb->bump_mat[i][1], &tss[D3DTSS_BUMPENVMAT01], sizeof(float));
                         memcpy(&cb->bump_mat[i][2], &tss[D3DTSS_BUMPENVMAT10], sizeof(float));
                         memcpy(&cb->bump_mat[i][3], &tss[D3DTSS_BUMPENVMAT11], sizeof(float));
+                        if (g_combiner_state.xmode[i] == XTM_BUMPENVMAP_LUM) {
+                            memcpy(&cb->bump_lum[i][0], &tss[D3DTSS_BUMPENVLSCALE], sizeof(float));
+                            memcpy(&cb->bump_lum[i][1], &tss[D3DTSS_BUMPENVLOFFSET], sizeof(float));
+                        }
                     }
                     switch (src) {
                     case D3DFMT_Q8W8V8U8: case D3DFMT_X8L8V8U8: case D3DFMT_LIN_X8L8V8U8:
