@@ -1472,18 +1472,21 @@ static void apply_control_overrides(unsigned port, XBOX_GAMEPAD *out)
     SHORT t;
 
     /* 1. Gameplay button presets (menu A/B/Start/Back/D-Pad stay intact).
-     *    TS2 Xbox default:  RT=Fire, LT=Aim, RB/Black=Alt Fire, LB/White=Crouch,
-     *                       Y=Reload, L3=Crouch, R3=Aim Mode.
+     *    TS2 Xbox default:  RT=Fire, LT=Aim, RB/Black=Alt Fire, LB/White=Unused,
+     *                       B=Crouch, X=Unused, Y=Reload, L3=Crouch, R3=Aim Mode.
      *    TSFP Xbox default: RT=Fire, LT=Aim, RB/Black=Melee, LB/White=Grenade,
-     *                       Y=Reload, L3=Crouch, R3=Aim/Zoom. */
+     *                       B=Crouch, X=Reload, Y=Unassigned, L3=Crouch, R3=Aim/Zoom. */
     switch (p->preset) {
-    case 1: /* duty_calls: bumpers <-> thumb clicks (LB<->L3 crouch, RB<->R3 aim) */
-        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_BLACK], &out->wButtons, XBOX_GAMEPAD_RIGHT_THUMB);
-        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_WHITE], &out->wButtons, XBOX_GAMEPAD_LEFT_THUMB);
+    case 1: /* duty_calls: LT Aim, RT Fire, X Reload, B Crouch, RB/LB Melee & Grenade */
+        if (tid == 0x4553000Au) {
+            swap_analog(&out->bAnalogButtons[XBOX_BUTTON_X], &out->bAnalogButtons[XBOX_BUTTON_Y]);
+        }
         break;
-    case 2: /* spartan: Halo-style RB <-> Y (reload on RB), LB <-> L3 (crouch on LB) */
-        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_WHITE], &out->wButtons, XBOX_GAMEPAD_LEFT_THUMB);
-        swap_analog(&out->bAnalogButtons[XBOX_BUTTON_BLACK], &out->bAnalogButtons[XBOX_BUTTON_Y]);
+    case 2: /* spartan: Halo-style R3 Zoom (LT<->R3), RT Fire, X Reload, L3 Crouch */
+        swap_analog_digital(&out->bAnalogButtons[XBOX_BUTTON_LTRIGGER], &out->wButtons, XBOX_GAMEPAD_RIGHT_THUMB);
+        if (tid == 0x4553000Au) {
+            swap_analog(&out->bAnalogButtons[XBOX_BUTTON_X], &out->bAnalogButtons[XBOX_BUTTON_Y]);
+        }
         break;
     case 3: /* tactical: swap L3 <-> R3 (Crouch on R3, Aim/Zoom on L3) */
         swap_digital_pair(&out->wButtons, XBOX_GAMEPAD_LEFT_THUMB, XBOX_GAMEPAD_RIGHT_THUMB);

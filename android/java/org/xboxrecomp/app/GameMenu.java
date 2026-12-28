@@ -61,9 +61,9 @@ final class GameMenu {
     private static final String[] PRESETS = { "classic", "duty_calls", "spartan", "tactical", "ps2_classic" };
     private static final String[] PRESET_NAMES = { "Classic", "Duty Calls", "Spartan", "Tactical", "PS2 Classic" };
     private static final String[] PRESET_NOTES = {
-        "Native Xbox: RT Fire, LT Aim, Y Reload, L3 Crouch, R3 Aim",
-        "LB\u2194L3 \u00B7 RB\u2194R3 (crouch/aim on bumpers)",
-        "RB\u2194Y (reload on RB) \u00B7 LB\u2194L3 (crouch on LB)",
+        "Native Xbox: RT Fire, LT Aim, B Crouch, L3 Crouch, R3 Aim",
+        "LT Aim \u00B7 RT Fire \u00B7 X Reload \u00B7 B Crouch (RB/LB intact)",
+        "R3 Zoom (LT\u2194R3) \u00B7 RT Fire \u00B7 X Reload \u00B7 L3 Crouch",
         "L3\u2194R3 (crouch on R3, aim/zoom on L3)",
         "RT\u2194RB \u00B7 LT\u2194LB (R1/L1 fire & aim)"
     };
