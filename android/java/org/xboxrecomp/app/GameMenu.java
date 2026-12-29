@@ -53,6 +53,15 @@ final class GameMenu {
     private static final String[] TOUCH_NAMES = { "Automatic", "On", "Off" };
     private static final String[] SYSLINK = { "off", "host", "join", "udp" };
     private static final String[] SYSLINK_NAMES = { "Off", "Host", "Join", "UDP Bridge (XLink)" };
+    private static final String[] ANISO = { "0", "1", "2", "4", "8", "16" };
+    private static final String[] ANISO_NAMES = { "Off", "1x", "2x", "4x", "8x", "16x" };
+    private static final String[] GYRO_MODES = { "off", "ads", "always" };
+    private static final String[] GYRO_NAMES = { "Off", "ADS Only (LT)", "Always On" };
+    private static final String[] GYRO_NOTES = {
+        "Disabled (default, zero sensor overhead)",
+        "Active while holding aim (LT or Spartan R3)",
+        "Always adds handheld/pad gyro to right stick"
+    };
 
     private static final String[] PORTS = { "0", "1", "2", "3" };
     private static final String[] PORT_NAMES = { "Player 1", "Player 2", "Player 3", "Player 4" };
@@ -281,7 +290,27 @@ final class GameMenu {
         dynamicChoiceRow(list, "Button Preset", "ctl_preset", PRESETS, PRESET_NAMES, PRESET_NOTES);
         dynamicChoiceRow(list, "Invert Y-Axis", "ctl_invert_y", INVERTS, INVERT_NAMES, INVERT_NOTES);
         toggleRow(list, "Flip Bumpers / Triggers", "Swaps LB\u2194LT and RB\u2194RT on any preset", "ctl_flip_bumpers");
+        toggleRow(list, "Bumpers as Triggers", "LB/RB also pull LT/RT (clears Black/White)", "ctl_bumpers_as_triggers");
         dynamicChoiceRow(list, "Stick Layout", "ctl_stick_layout", LAYOUTS, LAYOUT_NAMES, LAYOUT_NOTES);
+
+        list.addView(section("Handheld Gyro Aim"));
+        dynamicChoiceRow(list, "Gyro Aim", "ctl_gyro_mode", GYRO_MODES, GYRO_NAMES, GYRO_NOTES);
+        int gsensNow = clampInt(parseInt(values.get("ctl_gyro_sens"), 100), 20, 300);
+        final TextView gsensLabel = text("Gyro Sensitivity  " + gsensNow + "%", 16, TEXT, false);
+        final SeekBar gsensBar = new SeekBar(activity);
+        gsensBar.setMax(28); // 20..300 step 10
+        gsensBar.setProgress(Math.round((gsensNow - 20) / 10f));
+        gsensBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                int sens = 20 + p * 10;
+                gsensLabel.setText("Gyro Sensitivity  " + sens + "%");
+                values.put("ctl_gyro_sens", String.valueOf(sens));
+                host.set("ctl_gyro_sens", String.valueOf(sens));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        list.addView(wrapSlider(gsensLabel, gsensBar));
 
         list.addView(section("Stick Feel (Live)"));
         int respIdx = indexOf(RESPONSES, values.get("ctl_stick_response"));
@@ -513,6 +542,9 @@ final class GameMenu {
         choiceRow(list, "Resolution (requires restart)", null,
                   "resolution_scale", new String[] { "display", "1", "2", "3", "4" },
                   new String[] { "Display (1080p)", "Native (1x)", "2x", "3x", "4x" });
+        choiceRow(list, "Texture sharpness (requires restart)",
+                  "Off leaves the game's own filtering; 1x\u201316x forces AF",
+                  "anisotropy", ANISO, ANISO_NAMES);
 
         list.addView(section("Touch controls"));
         choiceRow(list, "Show", "Automatic: shown with no controller connected",

@@ -69,6 +69,15 @@ void recomp_pad_name(int slot, char *out, size_t n);
  * next call. A pad without motors ignores it. */
 void recomp_pad_rumble(int slot, uint16_t low, uint16_t high);
 
+/* Opt-in SDL3 gyroscope aim (zero overhead when disabled). Enables/disables
+ * the player-1 gamepad gyro if present, otherwise the handheld's built-in
+ * SDL_SENSOR_GYRO (e.g. Android ASensorManager). */
+void recomp_pad_gyro_set_enabled(int on);
+
+/* Read latest angular velocity mapped to screen yaw (right positive) and pitch
+ * (up positive), in rad/s. Returns 1 if gyro is active and returned data. */
+int  recomp_pad_gyro_read(float out_yaw_pitch[2]);
+
 #ifdef __cplusplus
 }
 #endif

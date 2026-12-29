@@ -444,3 +444,172 @@ void recomp_pad_rumble(int slot, uint16_t low, uint16_t high)
     }
     SDL_UnlockSpinlock(&g_lock);
 }
+
+/* ---- SDL3 Gyroscope (opt-in handheld IMU / gyro gamepad) -------------- */
+
+static int         g_gyro_wanted;
+static int         g_gyro_sensor_init;  /* 0 not tried, 1 ok, -1 failed */
+static SDL_Sensor *g_gyro_sensor;
+static int         g_gyro_pad_active;
+static SDL_Gamepad *g_gyro_pad_ptr;
+static int         g_gyro_logged;
+
+static void gyro_close_locked(void)
+{
+    if (g_gyro_sensor) {
+        SDL_CloseSensor(g_gyro_sensor);
+        g_gyro_sensor = NULL;
+    }
+    if (g_gyro_pad_ptr) {
+        if (SDL_GamepadConnected(g_gyro_pad_ptr))
+            SDL_SetGamepadSensorEnabled(g_gyro_pad_ptr, SDL_SENSOR_GYRO, false);
+        g_gyro_pad_ptr = NULL;
+    }
+    g_gyro_pad_active = 0;
+    g_gyro_logged = 0;
+}
+
+static void gyro_open_locked(void)
+{
+    /* Prefer player 1's gamepad gyro (DualSense / Switch Pro / etc.) if it has one. */
+    if (g_sdl[0].pad && SDL_GamepadHasSensor(g_sdl[0].pad, SDL_SENSOR_GYRO)) {
+        if (g_gyro_pad_ptr == g_sdl[0].pad && g_gyro_pad_active)
+            return;
+        gyro_close_locked();
+        if (SDL_SetGamepadSensorEnabled(g_sdl[0].pad, SDL_SENSOR_GYRO, true)) {
+            g_gyro_pad_ptr = g_sdl[0].pad;
+            g_gyro_pad_active = 1;
+            if (!g_gyro_logged) {
+                fprintf(stderr, "[INPUT] gyro aim: using gamepad SDL_SENSOR_GYRO\n");
+                g_gyro_logged = 1;
+            }
+            return;
+        }
+    }
+    /* Otherwise open the handheld's built-in IMU via SDL_INIT_SENSOR. */
+    if (g_gyro_sensor)
+        return;
+    if (g_gyro_sensor_init == 0) {
+#ifndef _WIN32
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#endif
+        if (SDL_InitSubSystem(SDL_INIT_SENSOR)) {
+            g_gyro_sensor_init = 1;
+        } else {
+            fprintf(stderr, "[INPUT] SDL3 sensor init failed: %s\n", SDL_GetError());
+            g_gyro_sensor_init = -1;
+            return;
+        }
+    }
+    if (g_gyro_sensor_init < 0)
+        return;
+    {
+        int n = 0, i;
+        SDL_SensorID *ids = SDL_GetSensors(&n);
+        SDL_SensorID pick = 0;
+        for (i = 0; ids && i < n; i++) {
+            if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_GYRO) {
+                const char *sname = SDL_GetSensorNameForID(ids[i]);
+                if (!pick)
+                    pick = ids[i];
+                if (sname && SDL_strcasestr(sname, "non-wakeup")) {
+                    pick = ids[i];
+                    break;
+                }
+            }
+        }
+        SDL_free(ids);
+        if (pick) {
+            g_gyro_sensor = SDL_OpenSensor(pick);
+            if (g_gyro_sensor && !g_gyro_logged) {
+                const char *sname = SDL_GetSensorName(g_gyro_sensor);
+                fprintf(stderr, "[INPUT] gyro aim: using IMU sensor '%s'\n",
+                        sname ? sname : "(gyro)");
+                g_gyro_logged = 1;
+            }
+        } else if (!g_gyro_logged) {
+            fprintf(stderr, "[INPUT] gyro aim: no SDL_SENSOR_GYRO found on this device\n");
+            g_gyro_logged = 1;
+        }
+    }
+}
+
+void recomp_pad_gyro_set_enabled(int on)
+{
+    int want = on ? 1 : 0;
+    SDL_LockSpinlock(&g_lock);
+    if (g_gyro_wanted == want) {
+        if (want && !g_gyro_sensor && !g_gyro_pad_active)
+            gyro_open_locked();
+        SDL_UnlockSpinlock(&g_lock);
+        return;
+    }
+    g_gyro_wanted = want;
+    if (!want) {
+        gyro_close_locked();
+        fprintf(stderr, "[INPUT] gyro aim: disabled\n");
+    } else {
+        gyro_open_locked();
+    }
+    SDL_UnlockSpinlock(&g_lock);
+}
+
+int recomp_pad_gyro_read(float out_yaw_pitch[2])
+{
+    float raw[3] = { 0.0f, 0.0f, 0.0f };
+    int ok = 0, from_pad = 0;
+
+    if (!out_yaw_pitch)
+        return 0;
+    out_yaw_pitch[0] = 0.0f;
+    out_yaw_pitch[1] = 0.0f;
+    if (!g_gyro_wanted)
+        return 0;
+
+    SDL_LockSpinlock(&g_lock);
+    if (g_gyro_pad_active && g_gyro_pad_ptr) {
+        if (!SDL_GamepadConnected(g_gyro_pad_ptr)) {
+            g_gyro_pad_ptr = NULL;
+            g_gyro_pad_active = 0;
+        } else if (SDL_GetGamepadSensorData(g_gyro_pad_ptr, SDL_SENSOR_GYRO, raw, 3)) {
+            ok = 1;
+            from_pad = 1;
+        }
+    }
+    if (!ok && g_gyro_sensor) {
+        SDL_UpdateSensors();
+        if (SDL_GetSensorData(g_gyro_sensor, raw, 3))
+            ok = 1;
+    }
+    SDL_UnlockSpinlock(&g_lock);
+
+    if (!ok)
+        return 0;
+
+    if (from_pad) {
+        /* SDL gamepad gyro standard: X=pitch up(+), Y=yaw left(+), Z=roll. */
+        out_yaw_pitch[0] = -raw[1];
+        out_yaw_pitch[1] =  raw[0];
+    } else {
+#if defined(__ANDROID__)
+        /* Natural sensor frame on Android handhelds (RP5: ROTATION_90 landscape):
+         * In ROTATION_90, turning right = -omega_x, pitching up = -omega_y.
+         * Flip both in ROTATION_270 (seascape). */
+        SDL_DisplayOrientation ori = SDL_GetCurrentDisplayOrientation(SDL_GetPrimaryDisplay());
+        if (ori == SDL_ORIENTATION_LANDSCAPE_FLIPPED) {
+            out_yaw_pitch[0] =  raw[0];
+            out_yaw_pitch[1] =  raw[1];
+        } else if (ori == SDL_ORIENTATION_PORTRAIT) {
+            out_yaw_pitch[0] = -raw[1];
+            out_yaw_pitch[1] =  raw[0];
+        } else {
+            out_yaw_pitch[0] = -raw[0];
+            out_yaw_pitch[1] = -raw[1];
+        }
+#else
+        out_yaw_pitch[0] = -raw[1];
+        out_yaw_pitch[1] =  raw[0];
+#endif
+    }
+    return 1;
+}

@@ -522,8 +522,8 @@ int recomp_settings_write(const char *path, const RecompSettings *s)
         "# screens.                                      [RECOMP_WIDESCREEN_2D]\n"
         "widescreen_2d = %s\n"
         "\n"
-        "# Sharpen textures seen at a glancing angle, 1 to 16. The flat layer\n"
-        "# is left alone, which wants no filtering.              [RECOMP_ANISO]\n"
+        "# Sharpen textures seen at a glancing angle: 0 (off, the game's own\n"
+        "# filtering), 1, 2, 4, 8 or 16. 2D is left alone.       [RECOMP_ANISO]\n"
         "anisotropy = %d\n"
         "\n"
         "# Frame pacing: adaptive, 60, 30, or 0 for uncapped.  [RECOMP_FPS_CAP]\n"
@@ -875,6 +875,17 @@ int recomp_widescreen_title_extra_registers(int *out, int max)
 int recomp_title_keeps_time(void)
 {
     return RECOMP_TITLE_KEEPS_TIME;
+}
+
+/* RECOMP_TITLE_BUMPERS_AS_TRIGGERS=1: the default pad bindings give LB and
+ * RB the triggers (with LT and RT), not the Xbox's Black and White buttons. */
+int recomp_title_bumpers_as_triggers(void)
+{
+#if defined(RECOMP_TITLE_BUMPERS_AS_TRIGGERS)
+    return RECOMP_TITLE_BUMPERS_AS_TRIGGERS;
+#else
+    return 0;
+#endif
 }
 
 static RecompWideMode g_wide_mode = (RecompWideMode)(RECOMP_TITLE_WIDESCREEN);

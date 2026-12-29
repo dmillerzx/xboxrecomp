@@ -248,14 +248,22 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSettings(JNIEnv *env, jclass cls)
     if (sl_port < 1 || sl_port > 65535)
         sl_port = RECOMP_SYSLINK_DEFAULT_PORT;
     xl_safe = recomp_config_bool("RECOMP_XLINK_SAFE", "xlink_safe", 0);
-    snprintf(out, sizeof out,
-             "fps_overlay=%d;frame_cap=%s;touch_controls=%s;touch_opacity=%.2f;"
-             "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;"
-             "syslink=%s;syslink_host=%s;syslink_port=%d;xlink_safe=%d;%s",
-             hle_fps_overlay(), hle_frame_cap(), recomp_touch_mode(),
-             (double)recomp_touch_opacity(), (double)recomp_touch_scale(),
-             st.widescreen, st.resolution_scale,
-             sl_mode, sl_host ? sl_host : "", sl_port, xl_safe, ctl);
+    {
+        const char *aniso_env = getenv("RECOMP_ANISO");
+        int aniso = (aniso_env && *aniso_env)
+                    ? (!strcmp(aniso_env, "off") ? 0 : atoi(aniso_env))
+                    : st.anisotropy;
+        if (aniso < 0) aniso = 0;
+        if (aniso > 16) aniso = 16;
+        snprintf(out, sizeof out,
+                 "fps_overlay=%d;frame_cap=%s;touch_controls=%s;touch_opacity=%.2f;"
+                 "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;anisotropy=%d;"
+                 "syslink=%s;syslink_host=%s;syslink_port=%d;xlink_safe=%d;%s",
+                 hle_fps_overlay(), hle_frame_cap(), recomp_touch_mode(),
+                 (double)recomp_touch_opacity(), (double)recomp_touch_scale(),
+                 st.widescreen, st.resolution_scale, aniso,
+                 sl_mode, sl_host ? sl_host : "", sl_port, xl_safe, ctl);
+    }
     return (*env)->NewStringUTF(env, out);
 }
 
@@ -296,6 +304,15 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
         recomp_settings_set_widescreen(&st, atoi(value) ? 1 : 0);
     } else if (!strcmp(key, "resolution_scale")) {
         st.resolution_scale = atoi(value) < 1 ? 1 : atoi(value) > 4 ? 4 : atoi(value);
+    } else if (!strcmp(key, "anisotropy")) {
+        int a = (!strcmp(value, "off") || !*value) ? 0 : atoi(value);
+        char abuf[16];
+        if (a < 0) a = 0;
+        if (a > 16) a = 16;
+        st.anisotropy = a;
+        snprintf(abuf, sizeof abuf, "%d", a);
+        setenv("RECOMP_ANISO", abuf, 1);
+        android_update_env_file("RECOMP_ANISO", abuf);
     } else if (!strcmp(key, "syslink")) {
         snprintf(st.syslink, sizeof st.syslink, "%s", value);
         if (!strcmp(value, "off") || !*value) {

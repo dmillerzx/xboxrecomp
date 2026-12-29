@@ -78,6 +78,7 @@ public class SetupActivity extends Activity {
     static final String KEY_WIDESCREEN_2D = "widescreen_2d";
     static final String KEY_FRAME_INTERP = "frame_interp";
     static final String KEY_FPS_CAP = "fps_cap";
+    static final String KEY_ANISO = "anisotropy";
     static final String KEY_TS2_FOV = "ts2_fov";
     static final String KEY_TS2_WFOV = "ts2_wfov";
     static final String KEY_TSFP_FOV = "tsfp_fov";
@@ -271,6 +272,25 @@ public class SetupActivity extends Activity {
         clp.setMargins(dp(6), dp(4), dp(6), dp(4));
         box.addView(capBtn, clp);
 
+        String curAniso = normalizeAniso(prefs.getString(KEY_ANISO, "0"));
+        View anisoBtn = button("Texture Sharpness (AF): " + anisoLabel(curAniso),
+                               "0 (Off, game filtering) or 1x / 2x / 4x / 8x / 16x (RECOMP_ANISO)",
+                               null);
+        TextView anisoTitle = (TextView) ((LinearLayout) anisoBtn).getChildAt(0);
+        anisoBtn.setOnClickListener(v -> {
+            String cur = normalizeAniso(prefs.getString(KEY_ANISO, "0"));
+            String next = "0".equals(cur) ? "1"
+                        : "1".equals(cur) ? "2"
+                        : "2".equals(cur) ? "4"
+                        : "4".equals(cur) ? "8"
+                        : "8".equals(cur) ? "16" : "0";
+            prefs.edit().putString(KEY_ANISO, next).apply();
+            anisoTitle.setText("Texture Sharpness (AF): " + anisoLabel(next));
+        });
+        LinearLayout.LayoutParams alp = wide();
+        alp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(anisoBtn, alp);
+
         if (hasTs2) {
             box.addView(fovSlider("TS2 World FOV", KEY_TS2_FOV, 45, 120), sliderLp());
             box.addView(fovSlider("TS2 Weapon FOV", KEY_TS2_WFOV, 30, 90), sliderLp());
@@ -435,6 +455,19 @@ public class SetupActivity extends Activity {
         return "Adaptive";
     }
 
+    private static String normalizeAniso(String a) {
+        if (a == null) return "0";
+        String s = a.trim().toLowerCase(Locale.US);
+        if ("1".equals(s) || "2".equals(s) || "4".equals(s) || "8".equals(s) || "16".equals(s))
+            return s;
+        return "0";
+    }
+
+    private static String anisoLabel(String a) {
+        String n = normalizeAniso(a);
+        return "0".equals(n) ? "Off" : (n + "x");
+    }
+
     private static String normalizeSyslinkMode(String m) {
         if (m == null) return "off";
         String s = m.trim().toLowerCase(Locale.US);
@@ -544,6 +577,11 @@ public class SetupActivity extends Activity {
             if ("adaptive".equals(fc) || "60".equals(fc) || "120".equals(fc) || "0".equals(fc))
                 ed.putString(KEY_FPS_CAP, fc);
         }
+        if (!prefs.contains(KEY_ANISO)) {
+            String an = env.get("RECOMP_ANISO");
+            if (an != null)
+                ed.putString(KEY_ANISO, normalizeAniso(an));
+        }
         ed.apply();
     }
 
@@ -565,6 +603,7 @@ public class SetupActivity extends Activity {
         String hudMode = prefs.getString(KEY_WIDESCREEN_2D, "side");
         int frameInterp = prefs.getInt(KEY_FRAME_INTERP, 1);
         String fpsCap = prefs.getString(KEY_FPS_CAP, "adaptive");
+        String aniso = normalizeAniso(prefs.getString(KEY_ANISO, "0"));
 
         boolean isTsfp = "tsfp".equals(titleId);
         int fov = prefs.getInt(isTsfp ? KEY_TSFP_FOV : KEY_TS2_FOV, 0);
@@ -575,6 +614,7 @@ public class SetupActivity extends Activity {
         env.put("RECOMP_WIDESCREEN_2D", hudMode);
         env.put("RECOMP_FRAME_INTERP", String.valueOf(frameInterp));
         env.put("RECOMP_FPS_CAP", fpsCap);
+        env.put("RECOMP_ANISO", aniso);
         env.put("RECOMP_FOV", String.valueOf(fov));
         env.put("RECOMP_WEAPON_FOV", String.valueOf(wfov));
         // Controls are now managed live per-game/per-profile in GameMenu -> Controls.

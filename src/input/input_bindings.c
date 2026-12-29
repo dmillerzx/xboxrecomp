@@ -316,9 +316,23 @@ static void defaults_for(Controller *c, int port)
     c->deadzone = DEADZONE_DEFAULT;
     for (i = 0; i < (int)(sizeof DEFAULTS / sizeof DEFAULTS[0]); i++) {
         int k = control_index(DEFAULTS[i].control);
+        const char *pad = DEFAULTS[i].pad;
         if (k < 0)
             continue;
-        bind_add(&c->bind[k], DEFAULTS[i].pad, &bad);
+        /* A title can give the bumpers to the triggers: LB pulls the left
+         * trigger and RB the right, as LT and RT still do, and Black and
+         * White keep only their keys (recomp_title_bumpers_as_triggers). */
+        if (recomp_title_bumpers_as_triggers()) {
+            if (strcmp(DEFAULTS[i].control, "black") == 0 ||
+                strcmp(DEFAULTS[i].control, "white") == 0)
+                pad = NULL;
+            else if (strcmp(DEFAULTS[i].control, "ltrigger") == 0)
+                bind_add(&c->bind[k], "pad:lshoulder", &bad);
+            else if (strcmp(DEFAULTS[i].control, "rtrigger") == 0)
+                bind_add(&c->bind[k], "pad:rshoulder", &bad);
+        }
+        if (pad)
+            bind_add(&c->bind[k], pad, &bad);
         if (port == 0 && DEFAULTS[i].key)
             bind_add(&c->bind[k], DEFAULTS[i].key, &bad);
     }
@@ -726,6 +740,8 @@ void recomp_bindings_init(void)
     }
     for (i = 0; i < PORTS; i++)
         describe(&g_ctl[i], g_ctl[i].label, sizeof g_ctl[i].label);
+    if (recomp_title_bumpers_as_triggers())
+        fprintf(stderr, "[INPUT] default pad bindings: LB and RB pull the triggers, as LT and RT do\n");
     fprintf(stderr, "[INPUT] bindings from %s\n",
             g_have_path ? g_path : "the built-in defaults (no config file)");
     for (i = 0; i < PORTS; i++)
@@ -1070,15 +1086,23 @@ static int radial_deadzone_enabled(void)
 
 #define RP5_DEFAULT_DEADZONE 1600
 #define RP5_DEFAULT_CURVE    1.05
+#define GYRO_DEFAULT_SENS    100
+#define GYRO_MIN_SENS        20
+#define GYRO_MAX_SENS        300
+#define GYRO_DEADZONE_RAD_S  0.03f
+#define GYRO_FULL_RAD_S      1.50f
 
 typedef struct {
-    int    preset;         /* 0=classic, 1=duty_calls, 2=spartan, 3=tactical, 4=ps2_classic */
-    int    invert_y;       /* 0=default, 1=force_invert, 2=force_normal */
-    int    flip_bumpers;   /* 0=off, 1=swap LB<->LT and RB<->RT */
-    int    stick_layout;   /* 0=default, 1=southpaw, 2=legacy, 3=tsfp_radical */
-    int    stick_response; /* 0=default, 1=tight, 2=smooth, 3=custom */
-    int    deadzone;       /* 500..5000 */
-    double stick_curve;    /* 0.80..2.00 */
+    int    preset;              /* 0=classic, 1=duty_calls, 2=spartan, 3=tactical, 4=ps2_classic */
+    int    invert_y;            /* 0=default, 1=force_invert, 2=force_normal */
+    int    flip_bumpers;        /* 0=off, 1=swap LB<->LT and RB<->RT */
+    int    bumpers_as_triggers; /* 0=off, 1=LB/RB also pull LT/RT */
+    int    stick_layout;        /* 0=default, 1=southpaw, 2=legacy, 3=tsfp_radical */
+    int    stick_response;      /* 0=default, 1=tight, 2=smooth, 3=custom */
+    int    deadzone;            /* 500..5000 */
+    double stick_curve;         /* 0.80..2.00 */
+    int    gyro_mode;           /* 0=off, 1=ads, 2=always */
+    int    gyro_sens;           /* 20..300 (percent, 100 = 1.0x) */
 } RecompControlProfile;
 
 static RecompControlProfile g_ctl_profiles[RECOMP_CONTROL_PROFILES];
@@ -1111,16 +1135,35 @@ static const char *const CTL_PRESET_NAMES[]   = { "classic", "duty_calls", "spar
 static const char *const CTL_INVERT_NAMES[]   = { "default", "invert", "normal" };
 static const char *const CTL_LAYOUT_NAMES[]   = { "default", "southpaw", "legacy", "tsfp_radical" };
 static const char *const CTL_RESPONSE_NAMES[] = { "default", "tight", "smooth", "custom" };
+static const char *const CTL_GYRO_NAMES[]     = { "off", "ads", "always" };
+
+static int clamp_gyro_sens(int s)
+{
+    if (s < GYRO_MIN_SENS) return GYRO_MIN_SENS;
+    if (s > GYRO_MAX_SENS) return GYRO_MAX_SENS;
+    return s;
+}
+
+static int parse_gyro_mode(const char *v)
+{
+    if (!v || !*v) return 0;
+    if (strcmp(v, "ads") == 0 || strcmp(v, "1") == 0) return 1;
+    if (strcmp(v, "always") == 0 || strcmp(v, "on") == 0 || strcmp(v, "2") == 0) return 2;
+    return 0;
+}
 
 static void profile_set_defaults(RecompControlProfile *p)
 {
-    p->preset         = 0;
-    p->invert_y       = 0;
-    p->flip_bumpers   = 0;
-    p->stick_layout   = 0;
-    p->stick_response = 0;
-    p->deadzone       = RP5_DEFAULT_DEADZONE;
-    p->stick_curve    = RP5_DEFAULT_CURVE;
+    p->preset              = 0;
+    p->invert_y            = 0;
+    p->flip_bumpers        = 0;
+    p->bumpers_as_triggers = 0;
+    p->stick_layout        = 0;
+    p->stick_response      = 0;
+    p->deadzone            = RP5_DEFAULT_DEADZONE;
+    p->stick_curve         = RP5_DEFAULT_CURVE;
+    p->gyro_mode           = 0;
+    p->gyro_sens           = GYRO_DEFAULT_SENS;
 }
 
 static int parse_preset_name(const char *v)
@@ -1242,10 +1285,13 @@ static void save_control_options(void)
         fprintf(f, "p%d.preset=%s\n", i, CTL_PRESET_NAMES[p->preset]);
         fprintf(f, "p%d.invert_y=%s\n", i, CTL_INVERT_NAMES[p->invert_y]);
         fprintf(f, "p%d.flip_bumpers=%d\n", i, p->flip_bumpers ? 1 : 0);
+        fprintf(f, "p%d.bumpers_as_triggers=%d\n", i, p->bumpers_as_triggers ? 1 : 0);
         fprintf(f, "p%d.stick_layout=%s\n", i, CTL_LAYOUT_NAMES[p->stick_layout]);
         fprintf(f, "p%d.stick_response=%s\n", i, CTL_RESPONSE_NAMES[p->stick_response]);
         fprintf(f, "p%d.deadzone=%d\n", i, p->deadzone);
         fprintf(f, "p%d.stick_curve=%.2f\n", i, p->stick_curve);
+        fprintf(f, "p%d.gyro_mode=%s\n", i, CTL_GYRO_NAMES[p->gyro_mode]);
+        fprintf(f, "p%d.gyro_sens=%d\n", i, clamp_gyro_sens(p->gyro_sens));
     }
     fclose(f);
 }
@@ -1290,10 +1336,13 @@ static int read_controls_conf(const char *path)
             if (strcmp(sub, "preset") == 0)             p->preset = parse_preset_name(v);
             else if (strcmp(sub, "invert_y") == 0)      p->invert_y = parse_invert_name(v);
             else if (strcmp(sub, "flip_bumpers") == 0)  p->flip_bumpers = atoi(v) ? 1 : 0;
+            else if (strcmp(sub, "bumpers_as_triggers") == 0) p->bumpers_as_triggers = atoi(v) ? 1 : 0;
             else if (strcmp(sub, "stick_layout") == 0)  p->stick_layout = parse_layout_name(v);
             else if (strcmp(sub, "stick_response") == 0)p->stick_response = parse_response_name(v);
             else if (strcmp(sub, "deadzone") == 0)      p->deadzone = clamp_deadzone(atoi(v));
             else if (strcmp(sub, "stick_curve") == 0)   p->stick_curve = clamp_curve(strtod(v, NULL));
+            else if (strcmp(sub, "gyro_mode") == 0)     p->gyro_mode = parse_gyro_mode(v);
+            else if (strcmp(sub, "gyro_sens") == 0)     p->gyro_sens = clamp_gyro_sens(atoi(v));
         }
     }
     fclose(f);
@@ -1327,6 +1376,11 @@ static void load_control_options(void)
         v = recomp_config_lookup("RECOMP_INVERT_Y", "invert_y");
         if (v && *v) p0->invert_y = parse_invert_name(v);
         p0->flip_bumpers = recomp_config_bool("RECOMP_FLIP_BUMPERS", "flip_bumpers", 0);
+        p0->bumpers_as_triggers = recomp_config_bool("RECOMP_BUMPERS_AS_TRIGGERS", "bumpers_as_triggers", 0);
+        v = recomp_config_lookup("RECOMP_GYRO_MODE", "gyro_mode");
+        if (v && *v) p0->gyro_mode = parse_gyro_mode(v);
+        v = recomp_config_lookup("RECOMP_GYRO_SENS", "gyro_sens");
+        if (v && *v) p0->gyro_sens = clamp_gyro_sens(atoi(v));
         v = recomp_config_lookup("RECOMP_STICK_LAYOUT", "stick_layout");
         if (v && *v) p0->stick_layout = parse_layout_name(v);
         v = recomp_config_lookup("RECOMP_STICK_RESPONSE", "stick_response");
@@ -1371,17 +1425,21 @@ void recomp_controls_format_settings(char *out, size_t n)
     p = &g_ctl_profiles[slot];
     snprintf(out, n,
              "ctl_port=%d;ctl_profile=%d;ctl_preset=%s;ctl_invert_y=%s;ctl_flip_bumpers=%d;"
-             "ctl_stick_layout=%s;ctl_stick_response=%s;ctl_deadzone=%d;ctl_stick_curve=%.2f;"
+             "ctl_bumpers_as_triggers=%d;ctl_stick_layout=%s;ctl_stick_response=%s;"
+             "ctl_deadzone=%d;ctl_stick_curve=%.2f;ctl_gyro_mode=%s;ctl_gyro_sens=%d;"
              "ctl_p0=%d;ctl_p1=%d;ctl_p2=%d;ctl_p3=%d",
              port,
              slot,
              CTL_PRESET_NAMES[p->preset],
              CTL_INVERT_NAMES[p->invert_y],
              p->flip_bumpers ? 1 : 0,
+             p->bumpers_as_triggers ? 1 : 0,
              CTL_LAYOUT_NAMES[p->stick_layout],
              CTL_RESPONSE_NAMES[p->stick_response],
              p->deadzone,
              p->stick_curve,
+             CTL_GYRO_NAMES[p->gyro_mode],
+             clamp_gyro_sens(p->gyro_sens),
              clamp_profile(g_ctl_active_port[0]),
              clamp_profile(g_ctl_active_port[1]),
              clamp_profile(g_ctl_active_port[2]),
@@ -1415,6 +1473,14 @@ int recomp_controls_set_option(const char *key, const char *value)
         p->invert_y = parse_invert_name(value);
     } else if (strcmp(key, "ctl_flip_bumpers") == 0) {
         p->flip_bumpers = (value && atoi(value) != 0) ? 1 : 0;
+    } else if (strcmp(key, "ctl_bumpers_as_triggers") == 0) {
+        p->bumpers_as_triggers = (value && atoi(value) != 0) ? 1 : 0;
+    } else if (strcmp(key, "ctl_gyro_mode") == 0) {
+        p->gyro_mode = parse_gyro_mode(value);
+        if (port == 0)
+            recomp_pad_gyro_set_enabled(p->gyro_mode != 0);
+    } else if (strcmp(key, "ctl_gyro_sens") == 0) {
+        p->gyro_sens = clamp_gyro_sens(value ? atoi(value) : GYRO_DEFAULT_SENS);
     } else if (strcmp(key, "ctl_stick_layout") == 0) {
         p->stick_layout = parse_layout_name(value);
     } else if (strcmp(key, "ctl_stick_response") == 0) {
@@ -1503,6 +1569,16 @@ static void apply_control_overrides(unsigned port, XBOX_GAMEPAD *out)
     if (p->flip_bumpers) {
         swap_analog(&out->bAnalogButtons[XBOX_BUTTON_RTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_BLACK]);
         swap_analog(&out->bAnalogButtons[XBOX_BUTTON_LTRIGGER], &out->bAnalogButtons[XBOX_BUTTON_WHITE]);
+    }
+
+    /* 2b. Bumpers as Triggers: LB/RB also pull LT/RT (Black/White cleared). */
+    if (p->bumpers_as_triggers) {
+        if (out->bAnalogButtons[XBOX_BUTTON_WHITE] > out->bAnalogButtons[XBOX_BUTTON_LTRIGGER])
+            out->bAnalogButtons[XBOX_BUTTON_LTRIGGER] = out->bAnalogButtons[XBOX_BUTTON_WHITE];
+        if (out->bAnalogButtons[XBOX_BUTTON_BLACK] > out->bAnalogButtons[XBOX_BUTTON_RTRIGGER])
+            out->bAnalogButtons[XBOX_BUTTON_RTRIGGER] = out->bAnalogButtons[XBOX_BUTTON_BLACK];
+        out->bAnalogButtons[XBOX_BUTTON_WHITE] = 0;
+        out->bAnalogButtons[XBOX_BUTTON_BLACK] = 0;
     }
 
     /* 3. Independent Stick Layout toggle. */
@@ -1746,6 +1822,38 @@ int recomp_bindings_sample(unsigned port, XBOX_GAMEPAD *out)
     }
     /* Apply per-port preset, bumper flip, stick layout & Y-axis inversion overrides. */
     apply_control_overrides(port, out);
+    /* Opt-in SDL3 handheld/gamepad gyro aim (default OFF, zero overhead when off). */
+    if (port == 0) {
+        const RecompControlProfile *gp = active_profile_for_port(0);
+        if (gp->gyro_mode != 0) {
+            int ads_ok = (gp->gyro_mode == 2) ||
+                         (out->bAnalogButtons[XBOX_BUTTON_LTRIGGER] >= TRIGGER_THRESHOLD) ||
+                         (gp->preset == 2 && (out->wButtons & XBOX_GAMEPAD_RIGHT_THUMB));
+            recomp_pad_gyro_set_enabled(1);
+            if (ads_ok) {
+                float g[2];
+                if (recomp_pad_gyro_read(g)) {
+                    float scale = ((float)clamp_gyro_sens(gp->gyro_sens) / 100.0f) / GYRO_FULL_RAD_S;
+                    float gx = g[0], gy = g[1];
+                    uint32_t tid = recomp_config_title_id();
+                    int pitch_inverted = (gp->invert_y == 1) ? 1 : (gp->invert_y == 2) ? 0 : (tid == 0x4553000Au);
+                    if (fabsf(gx) < GYRO_DEADZONE_RAD_S) gx = 0.0f;
+                    if (fabsf(gy) < GYRO_DEADZONE_RAD_S) gy = 0.0f;
+                    if (pitch_inverted) gy = -gy;
+                    gx *= scale;
+                    gy *= scale;
+                    if (gx > 1.0f) gx = 1.0f; else if (gx < -1.0f) gx = -1.0f;
+                    if (gy > 1.0f) gy = 1.0f; else if (gy < -1.0f) gy = -1.0f;
+                    if (gx != 0.0f || gy != 0.0f) {
+                        out->sThumbRX = add_look(out->sThumbRX, gx);
+                        out->sThumbRY = add_look(out->sThumbRY, gy);
+                    }
+                }
+            }
+        } else {
+            recomp_pad_gyro_set_enabled(0);
+        }
+    }
     /* The on-screen controls, on top of everything bound (touch_controls.h). */
     if (port == 0)
         recomp_touch_apply(out);

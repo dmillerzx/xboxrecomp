@@ -127,6 +127,9 @@ int            recomp_widescreen_title_extra_registers(int *out, int max);
 /* Whether the title's project asked for the centre 2D policy by default
  * (recomp_title_widescreen ... CENTRE_2D); widescreen_2d overrides it. */
 int            recomp_widescreen_title_centre_2d(void);
+/* Default pad bindings: LB and RB as the triggers, not Black and White. */
+int            recomp_title_bumpers_as_triggers(void);
+
 /* Whether the title lays its own 2D out for 16:9 (recomp_title_widescreen
  * ... OWN_2D): the renderer never squeezes it, whatever widescreen_2d says. */
 int            recomp_widescreen_title_own_2d(void);
@@ -234,7 +237,7 @@ typedef struct RecompSettings {
                                  * the camera alone, 0.75 is 4:3->16:9 */
     int  hor_plus_register;     /* RECOMP_REGISTER_AUTO, or an override: 0..191 */
     char widescreen_2d[16];     /* "auto" or "centre": where 2D goes in widescreen */
-    int  anisotropy;            /* 1..16 */
+    int  anisotropy;            /* 0 (off: game's own filtering) or 1..16 */
     char frame_cap[16];         /* "adaptive", "60", "30", "0", or above 60 */
     int  fps_overlay;           /* 0 or 1 */
     int  fullscreen;            /* 0 or 1: borderless, on the window's monitor */
