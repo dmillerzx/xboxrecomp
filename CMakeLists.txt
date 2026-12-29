@@ -220,8 +220,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_subdirectory(tests/kernel_file_relative) # delete and query relative to a folder handle
     add_subdirectory(tests/kernel_handle_dup)   # NtDuplicateObject's token, either file backend
     add_subdirectory(tests/kernel_tz_setting)   # the EEPROM time zone is the host's
+    add_subdirectory(tests/kernel_file_shared_handle) # two threads reading through one handle
+    add_subdirectory(tests/kernel_arg_abi)       # argument sizes and registers of the exports
+    add_subdirectory(tests/kernel_unwind)        # RtlUnwind on a worker's stack
+    add_subdirectory(tests/kernel_data_exports)  # KeSystemTime and the other exports that are variables
+    add_subdirectory(tests/win32_waits)         # events and semaphores: as Windows answers
     add_subdirectory(tests/audio_dsp)           # portable: speaker fold-down, I3DL2 reverb
     add_subdirectory(tests/input_mouse)         # portable: mouse: bindings and mouse look
+    if(WIN32)
+        add_subdirectory(tests/audio_output_xaudio2) # muted; skips with no device
+    endif()
     if(NOT WIN32)
         add_subdirectory(tests/host_window)     # needs a display; run by hand
         add_subdirectory(tests/audio_output)    # muted; skips with no device
@@ -242,6 +250,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # names its own file (RECOMP_DISPLAY_CONFIG) and touches no per-user one.
     add_test(NAME config_smoke COMMAND config_smoke)
     if(WIN32)
+        # Bound state objects on D3D11's software device: no window, no GPU.
+        add_test(NAME d3d8_states_smoke COMMAND d3d8_states_smoke)
         add_subdirectory(tests/nv2a_vsh_hlsl)       # D3DCompile
         add_subdirectory(tests/nv2a_combiners_hlsl)
     else()

@@ -184,6 +184,11 @@ BOOL   SetThreadPriority(HANDLE h, int priority);
  * host thread a guest thread starts would otherwise share the guest's core.
  * Does nothing off Linux. */
 void   w32_thread_unpin(void);
+/* On Android big.LITTLE with >= 3 non-prime perf cores, pins the calling audio
+ * thread onto its own dedicated perf core so background/worker threads do not
+ * contend with AAudio/SDL callbacks; falls back to w32_thread_unpin() elsewhere
+ * or when RECOMP_CORE_SPREAD=0. */
+void   w32_thread_pin_audio(void);
 int    GetThreadPriority(HANDLE h);
 VOID   SwitchToThread(void);
 DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
@@ -444,6 +449,7 @@ int   WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR wide, int wideCount,
 #define ERROR_ALREADY_EXISTS          183u
 #define ERROR_MORE_DATA               234u
 #define ERROR_NOT_OWNER               288u
+#define ERROR_TOO_MANY_POSTS          298u
 #define ERROR_MR_MID_NOT_FOUND        317u
 #define ERROR_IO_PENDING              997u
 #define ERROR_CANCELLED               1223u

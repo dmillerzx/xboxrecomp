@@ -548,7 +548,7 @@ static int postmix_install(SDL_AudioDeviceID dev, int muted)
 }
 
 #ifndef _WIN32
-void w32_thread_unpin(void);   /* win32_compat.h */
+void w32_thread_pin_audio(void);   /* win32_compat.h */
 #endif
 
 static void *open_device_thread(void *arg)
@@ -562,7 +562,7 @@ static void *open_device_thread(void *arg)
 #ifndef _WIN32
     /* Started from a guest thread: SDL's audio threads, which start from
      * this one, would share the guest's core (RECOMP_GUEST_ONE_CPU). */
-    w32_thread_unpin();
+    w32_thread_pin_audio();
 #endif
     /* SDL's audio brings up its event subsystem, which would otherwise turn
      * SIGINT/SIGTERM into a quit event nobody reads (src/host/host_sdl.c). */
