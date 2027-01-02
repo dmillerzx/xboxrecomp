@@ -1332,6 +1332,26 @@ enum {
 };
 void xbox_D3D8SetTwoDPlacement(int placement, uint32_t tag);
 
+/* Edge pinning, for a title with a 16:9 mode of its own whose HUD keeps its
+ * 4:3 positions: in widescreen, on the screen (or an offscreen target of the
+ * size named by xbox_D3D8SetEdgeTestTarget, drawn whole: the viewport all
+ * of it), the title's test is asked about every draw (the vertex shader handle
+ * -- an FVF for fixed function --, stage 0's texture size and format, 0
+ * without one, the vertices and the world, view and projection matrices, 16
+ * floats each in D3D row order) and answers how far to move it sideways, in
+ * the title's pixels (negative to the left, 0 to leave it); horizontally only.
+ * In an offscreen target the move is scaled by the target's width over the
+ * screen's. Gated live by RECOMP_HUD_EDGE_PIN / hud_edge_pin. */
+typedef int (*XboxD3D8EdgeTest)(DWORD handle, UINT tex_w, UINT tex_h, UINT tex_format,
+                                const void *vertices, UINT stride, UINT count,
+                                const float *world, const float *view, const float *projection);
+void xbox_D3D8SetEdgeTest(XboxD3D8EdgeTest test);
+
+/* An offscreen target size whose whole-target passes the edge test also sees:
+ * the title's picture of the whole frame, which it draws over the screen
+ * later, stretched to fit. 0, 0 (the default) for none. */
+void xbox_D3D8SetEdgeTestTarget(UINT width, UINT height);
+
 /* A title's own test for which of its fixed-function draws are screen-space.
  * The renderer knows two kinds: pre-transformed vertices, and a vertex
  * program that does not use the projection. A title can draw its 2D a third

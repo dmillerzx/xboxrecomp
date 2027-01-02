@@ -236,7 +236,8 @@ typedef struct RecompSettings {
     double hor_plus;            /* RECOMP_HOR_PLUS_AUTO, or an override: 0 leaves
                                  * the camera alone, 0.75 is 4:3->16:9 */
     int  hor_plus_register;     /* RECOMP_REGISTER_AUTO, or an override: 0..191 */
-    char widescreen_2d[16];     /* "auto" or "centre": where 2D goes in widescreen */
+    char widescreen_2d[16];     /* "auto", "side", or "centre": where 2D goes in widescreen */
+    int  hud_edge_pin;          /* 0 or 1: pin 4:3 HUD elements to 16:9 screen edges */
     int  anisotropy;            /* 0 (off: game's own filtering) or 1..16 */
     char frame_cap[16];         /* "adaptive", "60", "30", "0", or above 60 */
     int  fps_overlay;           /* 0 or 1 */

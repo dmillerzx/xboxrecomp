@@ -539,6 +539,7 @@ final class GameMenu {
         choiceRow(list, "Frame rate limit", null, "frame_cap", CAPS, CAP_NAMES);
         // Read when the game starts, so a change shows from the next start.
         toggleRow(list, "Widescreen (requires restart)", null, "widescreen");
+        toggleRow(list, "HUD edge pinning", "Pins 4:3 HUD elements to 16:9 screen edges", "hud_edge_pin");
         choiceRow(list, "Resolution (requires restart)", null,
                   "resolution_scale", new String[] { "display", "1", "2", "3", "4" },
                   new String[] { "Display (1080p)", "Native (1x)", "2x", "3x", "4x" });

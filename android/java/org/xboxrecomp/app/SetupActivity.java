@@ -76,6 +76,7 @@ public class SetupActivity extends Activity {
     static final String KEY_RES_SCALE = "res_scale_v2";
     static final String KEY_DYN_RES = "dyn_res_v2";
     static final String KEY_WIDESCREEN_2D = "widescreen_2d";
+    static final String KEY_HUD_EDGE_PIN = "hud_edge_pin";
     static final String KEY_FRAME_INTERP = "frame_interp";
     static final String KEY_FPS_CAP = "fps_cap";
     static final String KEY_ANISO = "anisotropy";
@@ -240,6 +241,24 @@ public class SetupActivity extends Activity {
         LinearLayout.LayoutParams hlp = wide();
         hlp.setMargins(dp(6), dp(4), dp(6), dp(4));
         box.addView(hudBtn, hlp);
+
+        boolean curHudPin = prefs.getBoolean(KEY_HUD_EDGE_PIN, true);
+        View hudPinBtn = button("HUD Edge Pinning: " + (curHudPin ? "ON" : "OFF"),
+                                "Pins 4:3 HUD elements to 16:9 screen edges (RECOMP_HUD_EDGE_PIN)",
+                                null);
+        TextView hudPinTitle = (TextView) ((LinearLayout) hudPinBtn).getChildAt(0);
+        hudPinBtn.setOnClickListener(v -> {
+            boolean next = !prefs.getBoolean(KEY_HUD_EDGE_PIN, true);
+            prefs.edit().putBoolean(KEY_HUD_EDGE_PIN, next).apply();
+            File envFile = new File(own, "recomp_env.txt");
+            Map<String, String> env = readEnvFile(envFile);
+            env.put("RECOMP_HUD_EDGE_PIN", next ? "1" : "0");
+            saveEnvMap(envFile, env);
+            hudPinTitle.setText("HUD Edge Pinning: " + (next ? "ON" : "OFF"));
+        });
+        LinearLayout.LayoutParams hplp = wide();
+        hplp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        box.addView(hudPinBtn, hplp);
 
         int curInterp = prefs.getInt(KEY_FRAME_INTERP, 1);
         View interpBtn = button("Frame Interpolation: " + (curInterp == 2 ? "120Hz (2x)" : "OFF (1x)"),
@@ -548,10 +567,18 @@ public class SetupActivity extends Activity {
 
     private void seedSettingsFromEnv(File own) {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (prefs.contains(KEY_RES_SCALE) && prefs.contains(KEY_WIDESCREEN_2D))
-            return;
         Map<String, String> env = readEnvFile(new File(own, "recomp_env.txt"));
         SharedPreferences.Editor ed = prefs.edit();
+        String hep = env.get("RECOMP_HUD_EDGE_PIN");
+        if (hep != null && !hep.isEmpty()) {
+            ed.putBoolean(KEY_HUD_EDGE_PIN, !"0".equals(hep) && !"off".equalsIgnoreCase(hep));
+        } else if (!prefs.contains(KEY_HUD_EDGE_PIN)) {
+            ed.putBoolean(KEY_HUD_EDGE_PIN, true);
+        }
+        if (prefs.contains(KEY_RES_SCALE) && prefs.contains(KEY_WIDESCREEN_2D)) {
+            ed.apply();
+            return;
+        }
         if (!prefs.contains(KEY_RES_SCALE)) {
             String rs = env.get("RECOMP_RES_SCALE");
             boolean dyn = "1".equals(env.get("RECOMP_DYN_RES"));
@@ -601,6 +628,7 @@ public class SetupActivity extends Activity {
                         : "2x".equals(resPreset) ? "2"
                         : "3x".equals(resPreset) ? "3" : "display";
         String hudMode = prefs.getString(KEY_WIDESCREEN_2D, "side");
+        boolean hudEdgePin = prefs.getBoolean(KEY_HUD_EDGE_PIN, true);
         int frameInterp = prefs.getInt(KEY_FRAME_INTERP, 1);
         String fpsCap = prefs.getString(KEY_FPS_CAP, "adaptive");
         String aniso = normalizeAniso(prefs.getString(KEY_ANISO, "0"));
@@ -612,6 +640,7 @@ public class SetupActivity extends Activity {
         env.put("RECOMP_RES_SCALE", resScale);
         env.put("RECOMP_DYN_RES", dynRes ? "1" : "0");
         env.put("RECOMP_WIDESCREEN_2D", hudMode);
+        env.put("RECOMP_HUD_EDGE_PIN", hudEdgePin ? "1" : "0");
         env.put("RECOMP_FRAME_INTERP", String.valueOf(frameInterp));
         env.put("RECOMP_FPS_CAP", fpsCap);
         env.put("RECOMP_ANISO", aniso);

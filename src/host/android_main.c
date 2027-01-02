@@ -42,6 +42,9 @@
 #include "touch_controls.h"
 #include "platform/host_main.h"
 
+extern int  d3d8_display_hud_edge_pin(void);
+extern void d3d8_display_set_hud_edge_pin(int on);
+
 /* The title's main(), renamed where its main.c is compiled: in this library,
  * or, when the title is a library of its own (XBOXRECOMP_SPLIT_TITLE),
  * found in it when it is loaded (android_title.c). */
@@ -257,11 +260,11 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSettings(JNIEnv *env, jclass cls)
         if (aniso > 16) aniso = 16;
         snprintf(out, sizeof out,
                  "fps_overlay=%d;frame_cap=%s;touch_controls=%s;touch_opacity=%.2f;"
-                 "touch_scale=%.2f;widescreen=%d;resolution_scale=%d;anisotropy=%d;"
+                 "touch_scale=%.2f;widescreen=%d;hud_edge_pin=%d;resolution_scale=%d;anisotropy=%d;"
                  "syslink=%s;syslink_host=%s;syslink_port=%d;xlink_safe=%d;%s",
                  hle_fps_overlay(), hle_frame_cap(), recomp_touch_mode(),
                  (double)recomp_touch_opacity(), (double)recomp_touch_scale(),
-                 st.widescreen, st.resolution_scale, aniso,
+                 st.widescreen, d3d8_display_hud_edge_pin(), st.resolution_scale, aniso,
                  sl_mode, sl_host ? sl_host : "", sl_port, xl_safe, ctl);
     }
     return (*env)->NewStringUTF(env, out);
@@ -302,6 +305,13 @@ Java_org_xboxrecomp_app_RecompActivity_nativeSet(JNIEnv *env, jclass cls, jstrin
         st.touch_scale = atof(value);
     } else if (!strcmp(key, "widescreen")) {
         recomp_settings_set_widescreen(&st, atoi(value) ? 1 : 0);
+    } else if (!strcmp(key, "hud_edge_pin")) {
+        int on = atoi(value) ? 1 : 0;
+        const char *v = on ? "1" : "0";
+        st.hud_edge_pin = on;
+        d3d8_display_set_hud_edge_pin(on);
+        setenv("RECOMP_HUD_EDGE_PIN", v, 1);
+        android_update_env_file("RECOMP_HUD_EDGE_PIN", v);
     } else if (!strcmp(key, "resolution_scale")) {
         st.resolution_scale = atoi(value) < 1 ? 1 : atoi(value) > 4 ? 4 : atoi(value);
     } else if (!strcmp(key, "anisotropy")) {

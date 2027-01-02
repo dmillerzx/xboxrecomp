@@ -44,6 +44,7 @@ typedef struct D3D8DisplayPolicy {
      * leaves seams in one that composes its menus from both. */
     int  centre_2d;
     int  side_2d;
+    int  hud_edge_pin;
     /* RECOMP_ANISO=<1..16>, the anisotropy to force on textures the title
      * already filters linearly. 1 leaves every sampler as the title asked
      * for it. */
@@ -57,6 +58,10 @@ const D3D8DisplayPolicy *d3d8_display_policy(void);
  * (xbox_D3D8SetWideFrames). Everything that treats a frame as widescreen
  * -- the 2D squeeze, the shape at present -- asks this. */
 int  d3d8_display_wide_now(void);
+/* Live HUD edge-pinning toggle (RECOMP_HUD_EDGE_PIN / hud_edge_pin, default 1).
+ * Thread-safe: may be updated from the UI thread while rendering is paused. */
+int  d3d8_display_hud_edge_pin(void);
+void d3d8_display_set_hud_edge_pin(int on);
 /* A frame has been presented (it notes each change of shape in the log). */
 void d3d8_display_frame_done(void);
 /* A draw in perspective onto the screen, for xbox_D3D8SetWideFramesAuto. */

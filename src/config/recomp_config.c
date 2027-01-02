@@ -296,6 +296,7 @@ void recomp_settings_defaults(RecompSettings *s)
     s->hor_plus          = RECOMP_HOR_PLUS_AUTO;
     s->hor_plus_register = RECOMP_REGISTER_AUTO;
     snprintf(s->widescreen_2d, sizeof s->widescreen_2d, "auto");
+    s->hud_edge_pin      = 1;            /* pin 4:3 HUD elements to 16:9 edges */
     s->anisotropy        = 0;            /* off: the game's own filtering */
     s->fps_overlay       = 0;
     s->fullscreen        = 0;
@@ -370,6 +371,8 @@ int recomp_settings_read(const char *path, RecompSettings *s)
         }
         if ((v = from_table("widescreen_2d")) != NULL)
             snprintf(s->widescreen_2d, sizeof s->widescreen_2d, "%s", v);
+        if ((v = from_table("hud_edge_pin")) != NULL)
+            s->hud_edge_pin = !off_word(v);
         if ((v = from_table("fov")) != NULL) {
             double d = atof(v);
             s->fov = d <= 0.0 ? 0.0 : (d < RECOMP_FOV_MIN ? RECOMP_FOV_MIN
@@ -522,6 +525,10 @@ int recomp_settings_write(const char *path, const RecompSettings *s)
         "# screens.                                      [RECOMP_WIDESCREEN_2D]\n"
         "widescreen_2d = %s\n"
         "\n"
+        "# Pin 4:3 HUD elements to the left and right edges of a 16:9 screen\n"
+        "# (1 = pinned to edges, 0 = centered 4:3).      [RECOMP_HUD_EDGE_PIN]\n"
+        "hud_edge_pin = %d\n"
+        "\n"
         "# Sharpen textures seen at a glancing angle: 0 (off, the game's own\n"
         "# filtering), 1, 2, 4, 8 or 16. 2D is left alone.       [RECOMP_ANISO]\n"
         "anisotropy = %d\n"
@@ -566,6 +573,7 @@ int recomp_settings_write(const char *path, const RecompSettings *s)
         "weapon_fov = %g\n",
         s->resolution_scale, s->widescreen, hor_plus, reg,
         s->widescreen_2d[0] ? s->widescreen_2d : "auto",
+        s->hud_edge_pin ? 1 : 0,
         s->anisotropy, s->frame_cap[0] ? s->frame_cap : "adaptive", s->fps_overlay,
         s->fullscreen, s->vrr, s->frame_interp < 1 ? 1 : s->frame_interp,
         s->mouse_look ? 1 : 0,

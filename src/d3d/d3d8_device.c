@@ -814,6 +814,14 @@ static BOOL two_d_squeeze(float *k_out, float *cx_out);
  * the picture. 1 is off. */
 static float g_3d_vzoom = 1.0f;
 
+/* Edge pinning (xbox_D3D8SetEdgeTest): a title with a 16:9 mode of its own
+ * that lays its HUD out for 4:3 can have pieces moved sideways towards the
+ * edges of the wider picture. g_edge_dx is the draw in hand's move, in the
+ * bound target's pixels (the title's, on the screen); 0 where it was. */
+static XboxD3D8EdgeTest g_edge_test;
+static float            g_edge_dx;
+static UINT             g_edge_target_w, g_edge_target_h;
+
 /* The vertical zoom for the draw in hand, about cy_out in host pixels of
  * the scene, or FALSE: off, a screen-space draw, an offscreen target, or a
  * frame shown at 4:3. */
@@ -1653,6 +1661,10 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *self, const RECT *src, co
     g_frame_3d_left_vp = FALSE;
     g_frame_3d_right_vp = FALSE;
     g_frame_hsplit_3d = FALSE;
+    if (g_edge_dx != 0.0f) {
+        g_edge_dx = 0.0f;
+        apply_host_viewport();
+    }
     g_feedback.dirty = 1;
     present_resolve();
     {
@@ -2425,6 +2437,10 @@ static HRESULT __stdcall dev_DrawPrimitive(IDirect3DDevice8 *self, D3DPRIMITIVET
 
     /* Prepare pipeline: shaders, input layout, constant buffers, render states */
     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+    if (g_edge_dx != 0.0f) {
+        g_edge_dx = 0.0f;
+        apply_host_viewport();
+    }
     d3d8_states_apply();
     offset_points(topology);
 
@@ -2450,6 +2466,10 @@ static HRESULT __stdcall dev_DrawIndexedPrimitive(IDirect3DDevice8 *self, D3DPRI
 
     /* Vertex shader: try programmable VS first, fall back to FVF fixed-function */
     d3d8_shaders_prepare_draw(g_device_state.vertex_shader);  /* VS, then the combiner PS or the fixed-function one */
+    if (g_edge_dx != 0.0f) {
+        g_edge_dx = 0.0f;
+        apply_host_viewport();
+    }
     d3d8_states_apply();
     offset_points(topology);
 
@@ -3026,6 +3046,8 @@ static void apply_host_viewport(void)
         hv.x = cx + (hv.x - cx) * k;
         hv.width *= k;
     }
+    if (g_edge_dx != 0.0f)
+        hv.x += g_edge_dx * sx;
 
     /* Hor+ for a title that can widen its field of view but not change its
      * aspect: its wider picture is taller by the same amount, so each 3D
@@ -3466,11 +3488,66 @@ int xbox_D3D8GetTwoDPlacement(uint32_t *tag)
     return g_2d_placement;
 }
 
+void xbox_D3D8SetEdgeTest(XboxD3D8EdgeTest test)
+{
+    g_edge_test = test;
+}
+
+void xbox_D3D8SetEdgeTestTarget(UINT width, UINT height)
+{
+    g_edge_target_w = width;
+    g_edge_target_h = height;
+}
+
+static float edge_target_scale(void)
+{
+    const D3DVIEWPORT8 *vp = &g_device_state.viewport;
+    UINT gw;
+
+    if (!g_cur_rt)
+        return 1.0f;
+    gw = d3d8_GetGuestWidth();
+    if (!gw || !g_edge_target_w || g_cur_rt->width != g_edge_target_w ||
+        g_cur_rt->height != g_edge_target_h || vp->X || vp->Y ||
+        vp->Width != g_cur_rt->width || vp->Height != g_cur_rt->height)
+        return 0.0f;
+    return (float)g_cur_rt->width / (float)gw;
+}
+
+static void edge_classify(const void *vertices, UINT stride, UINT count)
+{
+    float dx = 0.0f, scale = 0.0f;
+
+    if (g_edge_test && vertices && stride && count &&
+        d3d8_display_wide_now() && d3d8_display_hud_edge_pin() &&
+        (scale = edge_target_scale()) != 0.0f) {
+        IDirect3DBaseTexture8 *t = d3d8_GetStageTexture(0);
+        D3D8TextureInfo ti;
+        UINT w = 0, h = 0, f = 0;
+
+        if (t && d3d8_texture_info(t, &ti)) {
+            w = ti.width;
+            h = ti.height;
+            f = (UINT)ti.format;
+        }
+        dx = (float)g_edge_test(g_device_state.vertex_shader, w, h, f, vertices, stride, count,
+                                (const float *)&g_device_state.transforms[D3DTS_WORLD],
+                                (const float *)&g_device_state.transforms[D3DTS_VIEW],
+                                (const float *)&g_device_state.transforms[D3DTS_PROJECTION]) *
+             scale;
+    }
+    if (dx != g_edge_dx) {
+        g_edge_dx = dx;
+        apply_host_viewport();
+    }
+}
+
 /* Once per screen-space draw, after the shader path has said it is one:
  * where it goes in widescreen. The title's placement when it gave one,
  * otherwise the renderer's judgement from the draw's extent. */
 void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
 {
+    edge_classify(vertices, stride, count);
     /* A fixed-function draw through the title's projection is 3D to the
      * shader path. The title may know better: Max Payne draws its HUD, its
      * menus and its graphic novel as quads at one depth under the camera
@@ -3532,7 +3609,9 @@ void d3d8_place_2d_draw(const void *vertices, UINT stride, UINT count)
             set_squeeze(FALSE);
             break;
         }
-        anchor = two_d_side_anchor(vertices, stride, count);
+        anchor = d3d8_display_hud_edge_pin()
+                 ? two_d_side_anchor(vertices, stride, count)
+                 : XBOX_D3D8_2D_CENTRE;
 
         if (anchor != g_2d_anchor) {
             g_2d_anchor = anchor;
@@ -3777,6 +3856,10 @@ static HRESULT __stdcall dev_Swap(IDirect3DDevice8 *self, DWORD Flags)
     g_frame_3d_left_vp = FALSE;
     g_frame_3d_right_vp = FALSE;
     g_frame_hsplit_3d = FALSE;
+    if (g_edge_dx != 0.0f) {
+        g_edge_dx = 0.0f;
+        apply_host_viewport();
+    }
     g_feedback.dirty = 1;
     present_resolve();
     {

@@ -26,6 +26,11 @@
 
 static D3D8DisplayPolicy g_policy;
 static int               g_policy_read;
+#if defined(_WIN32)
+static volatile LONG     g_hud_edge_pin = -1;
+#else
+static volatile int      g_hud_edge_pin = -1;
+#endif
 
 const D3D8DisplayPolicy *d3d8_display_policy(void)
 {
@@ -80,6 +85,19 @@ const D3D8DisplayPolicy *d3d8_display_policy(void)
         g_policy.centre_2d = (v && (strcmp(v, "centre") == 0 || strcmp(v, "center") == 0)) ||
                              ((!v || !*v || strcmp(v, "auto") == 0) &&
                               recomp_widescreen_title_centre_2d());
+        g_policy.hud_edge_pin = recomp_config_bool("RECOMP_HUD_EDGE_PIN", "hud_edge_pin", 1);
+#if defined(_WIN32)
+        if (InterlockedCompareExchange(&g_hud_edge_pin, (LONG)(g_policy.hud_edge_pin ? 1 : 0), -1) != -1)
+            g_policy.hud_edge_pin = InterlockedCompareExchange(&g_hud_edge_pin, 0, 0) ? 1 : 0;
+#else
+        {
+            int expected = -1;
+            if (!__atomic_compare_exchange_n(&g_hud_edge_pin, &expected,
+                                             g_policy.hud_edge_pin ? 1 : 0, 0,
+                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                g_policy.hud_edge_pin = expected ? 1 : 0;
+        }
+#endif
         if (v && *v && !g_policy.centre_2d && !g_policy.side_2d && strcmp(v, "auto") != 0)
             fprintf(stderr, "D3D8 display: RECOMP_WIDESCREEN_2D=%s is neither auto, side, nor "
                     "centre; using auto\n", v);
@@ -149,6 +167,36 @@ void xbox_D3D8SetWideFrames(BOOL wide)
 int d3d8_display_wide_now(void)
 {
     return d3d8_display_policy()->widescreen && !g_title_narrow;
+}
+
+int d3d8_display_hud_edge_pin(void)
+{
+    int v;
+#if defined(_WIN32)
+    v = (int)InterlockedCompareExchange(&g_hud_edge_pin, 0, 0);
+#else
+    v = __atomic_load_n(&g_hud_edge_pin, __ATOMIC_RELAXED);
+#endif
+    if (v < 0) {
+        d3d8_display_policy();
+#if defined(_WIN32)
+        v = (int)InterlockedCompareExchange(&g_hud_edge_pin, 0, 0);
+#else
+        v = __atomic_load_n(&g_hud_edge_pin, __ATOMIC_RELAXED);
+#endif
+    }
+    return v ? 1 : 0;
+}
+
+void d3d8_display_set_hud_edge_pin(int on)
+{
+    int val = on ? 1 : 0;
+#if defined(_WIN32)
+    InterlockedExchange(&g_hud_edge_pin, (LONG)val);
+#else
+    __atomic_store_n(&g_hud_edge_pin, val, __ATOMIC_RELEASE);
+#endif
+    g_policy.hud_edge_pin = val;
 }
 
 /* Widescreen by what a frame draws (xbox_D3D8SetWideFramesAuto): whether
