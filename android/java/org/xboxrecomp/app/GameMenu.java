@@ -245,7 +245,7 @@ final class GameMenu {
         panel.addView(button("Settings", v -> showSettings()));
         quitButton = button("Quit game", v -> showQuit());
         panel.addView(quitButton);
-        TextView hint = text("Menu hotkey: Back+Start \u00B7 L3+R3 \u00B7 Back", 12, MUTED, false);
+        TextView hint = text(ButtonGlyphs.menuHint(ButtonGlyphs.read(activity)), 12, MUTED, false);
         hint.setPadding(dp(12), dp(20), dp(12), 0);
         panel.addView(hint);
         resume.requestFocus();
@@ -286,15 +286,30 @@ final class GameMenu {
         });
         list.addView(profRow);
 
+        String glyphStyle = ButtonGlyphs.read(activity);
+
         list.addView(section("Buttons & Aim"));
-        dynamicChoiceRow(list, "Button Preset", "ctl_preset", PRESETS, PRESET_NAMES, PRESET_NOTES);
+        int glyphIdx = indexOf(ButtonGlyphs.STYLES, glyphStyle);
+        TextView glyphVal = valueText(ButtonGlyphs.STYLE_NAMES[glyphIdx]);
+        TextView glyphNote = text(ButtonGlyphs.STYLE_NOTES[glyphIdx], 12, MUTED, false);
+        View glyphRow = rowWithNoteView("Button Prompt Glyphs", glyphNote, glyphVal);
+        glyphRow.setOnClickListener(v -> {
+            String next = ButtonGlyphs.next(ButtonGlyphs.read(activity));
+            ButtonGlyphs.write(activity, next);
+            showControls();
+        });
+        list.addView(glyphRow);
+
+        dynamicChoiceRow(list, "Button Preset", "ctl_preset", PRESETS, PRESET_NAMES,
+                         ButtonGlyphs.presetNotes(glyphStyle));
         dynamicChoiceRow(list, "Invert Y-Axis", "ctl_invert_y", INVERTS, INVERT_NAMES, INVERT_NOTES);
-        toggleRow(list, "Flip Bumpers / Triggers", "Swaps LB\u2194LT and RB\u2194RT on any preset", "ctl_flip_bumpers");
-        toggleRow(list, "Bumpers as Triggers", "LB/RB also pull LT/RT (clears Black/White)", "ctl_bumpers_as_triggers");
+        toggleRow(list, "Flip Bumpers / Triggers", ButtonGlyphs.flipBumpersNote(glyphStyle), "ctl_flip_bumpers");
+        toggleRow(list, "Bumpers as Triggers", ButtonGlyphs.bumpersAsTriggersNote(glyphStyle), "ctl_bumpers_as_triggers");
         dynamicChoiceRow(list, "Stick Layout", "ctl_stick_layout", LAYOUTS, LAYOUT_NAMES, LAYOUT_NOTES);
 
         list.addView(section("Handheld Gyro Aim"));
-        dynamicChoiceRow(list, "Gyro Aim", "ctl_gyro_mode", GYRO_MODES, GYRO_NAMES, GYRO_NOTES);
+        dynamicChoiceRow(list, "Gyro Aim", "ctl_gyro_mode", GYRO_MODES,
+                         ButtonGlyphs.gyroNames(glyphStyle), ButtonGlyphs.gyroNotes(glyphStyle));
         int gsensNow = clampInt(parseInt(values.get("ctl_gyro_sens"), 100), 20, 300);
         final TextView gsensLabel = text("Gyro Sensitivity  " + gsensNow + "%", 16, TEXT, false);
         final SeekBar gsensBar = new SeekBar(activity);
@@ -390,6 +405,10 @@ final class GameMenu {
             showControls();
         });
         list.addView(resetBtn);
+
+        TextView glyphLegend = text(ButtonGlyphs.legendLine(glyphStyle), 11, MUTED, false);
+        glyphLegend.setPadding(dp(12), dp(10), dp(12), dp(8));
+        list.addView(glyphLegend);
 
         panel.addView(button("Back", v -> showMain()));
         first.requestFocus();

@@ -443,9 +443,25 @@ public class SetupActivity extends Activity {
 
         TextView ctlNote = Theme.text(
             this,
-            "Controls: Press Back+Start (or L3+R3 / Back) in-game \u2192 Controls (saved per game & profile)",
+            ButtonGlyphs.launcherControlsHint(ButtonGlyphs.read(this)),
             12, Theme.TEXT_DIM, false);
-        ctlNote.setPadding(dp(6), dp(14), dp(6), dp(6));
+
+        String curGlyph = ButtonGlyphs.read(this);
+        View glyphBtn = button("Button Prompt Glyphs: " + ButtonGlyphs.label(curGlyph),
+                               "Cycles Xbox / RP5 Classic / PlayStation labels for Android UI & overlays",
+                               null);
+        TextView glyphTitle = (TextView) ((LinearLayout) glyphBtn).getChildAt(0);
+        glyphBtn.setOnClickListener(v -> {
+            String next = ButtonGlyphs.next(ButtonGlyphs.read(this));
+            ButtonGlyphs.write(this, next);
+            glyphTitle.setText("Button Prompt Glyphs: " + ButtonGlyphs.label(next));
+            ctlNote.setText(ButtonGlyphs.launcherControlsHint(next));
+        });
+        LinearLayout.LayoutParams glp = wide();
+        glp.setMargins(dp(6), dp(12), dp(6), dp(4));
+        box.addView(glyphBtn, glp);
+
+        ctlNote.setPadding(dp(6), dp(10), dp(6), dp(6));
         ctlNote.setGravity(Gravity.START);
         box.addView(ctlNote, wide());
 

@@ -39,6 +39,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -161,6 +162,7 @@ typedef struct {
 struct RhiShader {
     uint32_t       stage;
     uint64_t       id;
+    int32_t        refs;
     VkShaderModule module;
     uint32_t      *code;
     size_t         words;
@@ -225,14 +227,29 @@ typedef struct {
     uint32_t    topo_class;
 } PipeKey;
 
+enum { PIPE_READY = 0, PIPE_PENDING = 1, PIPE_FAILED = 2 };
+
 typedef struct {
-    PipeKey    key;
-    VkPipeline pipe;
-    Refl       b[MAX_REFL * 2];
-    uint32_t   nb;
-    uint32_t   vb_slots[MAX_VB];
-    uint32_t   nvb;
+    PipeKey          key;
+    VkPipeline       pipe;
+    volatile int32_t state;
+    Refl             b[MAX_REFL * 2];
+    uint32_t         nb;
+    uint32_t         vb_slots[MAX_VB];
+    uint32_t         nvb;
 } Pipe;
+
+typedef struct PsoJob {
+    Pipe                             *target;
+    PipeKey                           key;
+    RhiShader                        *vs;
+    RhiShader                        *ps;
+    VkVertexInputBindingDescription   vb[MAX_VB];
+    VkVertexInputAttributeDescription va[32];
+    uint32_t                          nvb;
+    uint32_t                          nva;
+    struct PsoJob                    *next;
+} PsoJob;
 
 static struct {
     VkInstance               instance;
@@ -251,12 +268,39 @@ static struct {
     VkFormat                 depth24;       /* D24S8, or D32S8 where there is none */
     int feat_depth_clamp, feat_fill, feat_bias_clamp, feat_aniso, feat_border, feat_lod_bias;
     int feat_query_reset, feat_precise;
-    int is_vk13, is_mali, disable_pcache;
+    int is_vk13, is_mali, is_adreno, is_powervr, is_xclipse, disable_pcache;
+    int async_pso;
+    const char *async_pso_reason;
     int                      validation;
 
     VkDescriptorSetLayout    set_layout;
     VkPipelineLayout         pipe_layout;
     VkPipelineCache          pcache;
+    VkPipelineCache          worker_pcache;
+
+    /* Async PSO compilation worker (opt-in on non-Mali; Adreno default) */
+    int                      pso_sync_init;
+    int                      pso_running;
+    int                      pso_stop;
+    PsoJob                  *pso_head;
+    PsoJob                  *pso_tail;
+    uint32_t                 pso_queued;
+    uint32_t                 pso_compiled;
+    uint32_t                 pso_failed;
+    uint32_t                 pso_sync;
+    uint32_t                 pso_skipped_draws;
+    uint32_t                 pso_dirty_cache;
+#if defined(_WIN32)
+    CRITICAL_SECTION         pso_lock;
+    CONDITION_VARIABLE       pso_cv;
+    CRITICAL_SECTION         pcache_lock;
+    HANDLE                   pso_thread;
+#else
+    pthread_mutex_t          pso_lock;
+    pthread_cond_t           pso_cv;
+    pthread_mutex_t          pcache_lock;
+    pthread_t                pso_thread;
+#endif
 
     VkSemaphore              timeline;
     uint64_t                 submitted, completed;
@@ -1672,6 +1716,9 @@ static int pick_physical_device(void)
     }
     V.is_vk13 = (V.props.apiVersion >= VK_API_VERSION_1_3);
     V.is_mali = (V.props.vendorID == 0x13B5u);
+    V.is_adreno = (V.props.vendorID == 0x5143u);
+    V.is_powervr = (V.props.vendorID == 0x1010u || ci_contains(V.props.deviceName, "powervr"));
+    V.is_xclipse = (V.props.vendorID == 0x144Du || ci_contains(V.props.deviceName, "xclipse"));
     {
         const char *pc_env = getenv("RECOMP_VK_PIPELINE_CACHE");
         if (pc_env && *pc_env)
@@ -1679,9 +1726,34 @@ static int pick_physical_device(void)
         else
             V.disable_pcache = V.is_mali;
     }
+    {
+        const char *ap_env = getenv("RECOMP_ASYNC_PSO");
+        if (ap_env && *ap_env) {
+            int off = (strcmp(ap_env, "0") == 0 || ci_contains(ap_env, "off") ||
+                       ci_contains(ap_env, "false") || ci_contains(ap_env, "no"));
+            V.async_pso = off ? 0 : 1;
+            V.async_pso_reason = "env-override";
+        } else if (V.is_mali) {
+            V.async_pso = 0;
+            V.async_pso_reason = "mali-guard";
+        } else if (V.is_powervr) {
+            V.async_pso = 0;
+            V.async_pso_reason = "powervr-guard";
+        } else if (V.is_xclipse) {
+            V.async_pso = 0;
+            V.async_pso_reason = "xclipse-guard";
+        } else if (V.is_adreno) {
+            V.async_pso = 1;
+            V.async_pso_reason = "adreno-default";
+        } else {
+            V.async_pso = 0;
+            V.async_pso_reason = "non-adreno-default";
+        }
+    }
     if (V.is_mali)
-        fprintf(stderr, "[RHI] vulkan: ARM Mali GPU detected (0x13B5, %s): enabling Mali safety guards (disk pipeline cache %s, conservative upload sync)\n",
-                V.props.deviceName, V.disable_pcache ? "disabled" : "forced on");
+        fprintf(stderr, "[RHI] vulkan: ARM Mali GPU detected (0x13B5, %s): enabling Mali safety guards (disk pipeline cache %s, single-threaded PSO %s, conservative upload sync)\n",
+                V.props.deviceName, V.disable_pcache ? "disabled" : "forced on",
+                V.async_pso ? "overridden" : "enforced");
     return 0;
 }
 
@@ -2034,26 +2106,88 @@ static void *pcache_load(size_t *bytes)
     return data;
 }
 
-static void pcache_save(void)
+static void pso_sync_init_once(void)
+{
+    if (V.pso_sync_init)
+        return;
+#if defined(_WIN32)
+    InitializeCriticalSection(&V.pso_lock);
+    InitializeConditionVariable(&V.pso_cv);
+    InitializeCriticalSection(&V.pcache_lock);
+#else
+    pthread_mutex_init(&V.pso_lock, NULL);
+    pthread_cond_init(&V.pso_cv, NULL);
+    pthread_mutex_init(&V.pcache_lock, NULL);
+#endif
+    V.pso_sync_init = 1;
+}
+
+static void pso_sync_destroy(void)
+{
+    if (!V.pso_sync_init)
+        return;
+#if defined(_WIN32)
+    DeleteCriticalSection(&V.pso_lock);
+    DeleteCriticalSection(&V.pcache_lock);
+#else
+    pthread_mutex_destroy(&V.pso_lock);
+    pthread_cond_destroy(&V.pso_cv);
+    pthread_mutex_destroy(&V.pcache_lock);
+#endif
+    V.pso_sync_init = 0;
+}
+
+static void pcache_lock_acquire(void)
+{
+    if (!V.pso_sync_init)
+        return;
+#if defined(_WIN32)
+    EnterCriticalSection(&V.pcache_lock);
+#else
+    pthread_mutex_lock(&V.pcache_lock);
+#endif
+}
+
+static void pcache_lock_release(void)
+{
+    if (!V.pso_sync_init)
+        return;
+#if defined(_WIN32)
+    LeaveCriticalSection(&V.pcache_lock);
+#else
+    pthread_mutex_unlock(&V.pcache_lock);
+#endif
+}
+
+static void pcache_save_ex(int merge_worker)
 {
     char path[1024];
     size_t n = 0;
-    void *data;
+    void *data = NULL;
 
     if (!V.pcache || !rhi_cache_file_path(PIPELINE_CACHE_DIR, PIPELINE_CACHE_FILE,
                                           path, sizeof path))
         return;
-    if (vkGetPipelineCacheData(V.dev, V.pcache, &n, NULL) != VK_SUCCESS || !n)
-        return;
-    data = malloc(n);
-    if (!data)
-        return;
-    if (vkGetPipelineCacheData(V.dev, V.pcache, &n, data) != VK_SUCCESS) {
-        free(data);
-        return;
+    pcache_lock_acquire();
+    if (merge_worker && V.worker_pcache)
+        vkMergePipelineCaches(V.dev, V.pcache, 1, &V.worker_pcache);
+    if (vkGetPipelineCacheData(V.dev, V.pcache, &n, NULL) == VK_SUCCESS && n) {
+        data = malloc(n);
+        if (data && vkGetPipelineCacheData(V.dev, V.pcache, &n, data) != VK_SUCCESS) {
+            free(data);
+            data = NULL;
+        }
     }
-    rhi_cache_file_write(path, data, n);
-    free(data);
+    pcache_lock_release();
+    if (data) {
+        rhi_cache_file_write(path, data, n);
+        free(data);
+    }
+}
+
+static void pcache_save(void)
+{
+    pcache_save_ex(0);
 }
 
 static int create_layouts(void)
@@ -2086,8 +2220,10 @@ static int create_layouts(void)
     lci.setLayoutCount = 1;
     lci.pSetLayouts = &V.set_layout;
     VKCHECK(vkCreatePipelineLayout(V.dev, &lci, NULL, &V.pipe_layout), "pipeline layout");
+    pso_sync_init_once();
     if (V.disable_pcache) {
         V.pcache = VK_NULL_HANDLE;
+        V.worker_pcache = VK_NULL_HANDLE;
         fprintf(stderr, "[RHI] vulkan: pipeline cache disabled%s\n",
                 V.is_mali ? " (ARM Mali guard)" : " (RECOMP_VK_PIPELINE_CACHE=0)");
     } else {
@@ -2103,6 +2239,17 @@ static int create_layouts(void)
             pci.initialDataSize = 0;
             pci.pInitialData = NULL;
             r = vkCreatePipelineCache(V.dev, &pci, NULL, &V.pcache);
+        }
+        if (r == VK_SUCCESS && V.async_pso) {
+            VkPipelineCacheCreateInfo wpci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+            wpci.initialDataSize = pci.initialDataSize;
+            wpci.pInitialData = pci.pInitialData;
+            if (vkCreatePipelineCache(V.dev, &wpci, NULL, &V.worker_pcache) != VK_SUCCESS) {
+                wpci.initialDataSize = 0;
+                wpci.pInitialData = NULL;
+                if (vkCreatePipelineCache(V.dev, &wpci, NULL, &V.worker_pcache) != VK_SUCCESS)
+                    V.worker_pcache = VK_NULL_HANDLE;
+            }
         }
         free(data);
         VKCHECK(r, "pipeline cache");
@@ -2344,6 +2491,9 @@ static int load_vulkan(void)
 #endif
 }
 
+static void pso_worker_start(void);
+static void pso_worker_stop(void);
+
 static int v_device_create(const RhiDeviceDesc *dd)
 {
     VkSurfaceFormatKHR formats[64];
@@ -2424,6 +2574,7 @@ static int v_device_create(const RhiDeviceDesc *dd)
         return -1;
     if (create_dummies() != 0)
         return -1;
+    pso_worker_start();
     fprintf(stderr, "[RHI] vulkan: %s, Vulkan %u.%u%s%s, present mode %s%s, depth %s%s\n",
             V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion),
             VK_API_VERSION_MINOR(V.props.apiVersion),
@@ -2442,6 +2593,7 @@ static void v_device_destroy(void)
 
     if (!V.dev)
         return;
+    pso_worker_stop();
     if (V.recording)
         submit(VK_NULL_HANDLE);
     vkDeviceWaitIdle(V.dev);
@@ -2454,7 +2606,8 @@ static void v_device_destroy(void)
     free(V.trash);
     for (i = 0; i < V.pipe_cap; i++)
         if (V.pipes && V.pipes[i]) {
-            vkDestroyPipeline(V.dev, V.pipes[i]->pipe, NULL);
+            if (V.pipes[i]->pipe)
+                vkDestroyPipeline(V.dev, V.pipes[i]->pipe, NULL);
             free(V.pipes[i]);
         }
     free(V.pipes);
@@ -2473,8 +2626,10 @@ static void v_device_destroy(void)
     if (SC.sc) vkDestroySwapchainKHR(V.dev, SC.sc, NULL);
     vkDestroySemaphore(V.dev, V.timeline, NULL);
     if (V.occl_pool) vkDestroyQueryPool(V.dev, V.occl_pool, NULL);
-    pcache_save();
+    pcache_save_ex(1);
+    if (V.worker_pcache) vkDestroyPipelineCache(V.dev, V.worker_pcache, NULL);
     if (V.pcache) vkDestroyPipelineCache(V.dev, V.pcache, NULL);
+    pso_sync_destroy();
     vkDestroyPipelineLayout(V.dev, V.pipe_layout, NULL);
     vkDestroyDescriptorSetLayout(V.dev, V.set_layout, NULL);
     vmaDestroyAllocator(V.vma);
@@ -3686,6 +3841,39 @@ static int reflect(RhiShader *sh)
 #define VK_CACHE_TAG "vulkan-dxc-2-b" VK_CACHE_STR(RHI_VK_PS_UNIFORM_BASE) \
                      "-t" VK_CACHE_STR(RHI_VK_TEXTURE_BASE) "-s" VK_CACHE_STR(RHI_VK_SAMPLER_BASE)
 
+static void shader_retain(RhiShader *s)
+{
+    if (!s)
+        return;
+#if defined(_WIN32)
+    InterlockedIncrement((volatile LONG *)&s->refs);
+#else
+    __atomic_add_fetch(&s->refs, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+static void shader_release(RhiShader *s, int from_worker)
+{
+    int32_t left;
+    if (!s)
+        return;
+#if defined(_WIN32)
+    left = (int32_t)InterlockedDecrement((volatile LONG *)&s->refs);
+#else
+    left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+#endif
+    if (left > 0)
+        return;
+    if (from_worker) {
+        if (s->module)
+            vkDestroyShaderModule(V.dev, s->module, NULL);
+    } else {
+        trash(T_MODULE, (uint64_t)s->module, NULL);
+    }
+    free(s->code);
+    free(s);
+}
+
 static RhiShader *v_shader_create(uint32_t stage, const RhiShaderSource *src, char *err, size_t err_len)
 {
     VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -3711,6 +3899,7 @@ static RhiShader *v_shader_create(uint32_t stage, const RhiShaderSource *src, ch
     }
     s->stage = stage;
     s->id = ++V.next_id;
+    s->refs = 1;
     s->code = code;
     s->words = bytes / 4;
     snprintf(s->entry, sizeof s->entry, "%s", src->entry ? src->entry : "main");
@@ -3731,9 +3920,7 @@ static void v_shader_destroy(RhiShader *s)
 {
     if (V.vs == s) V.vs = NULL;
     if (V.ps == s) V.ps = NULL;
-    trash(T_MODULE, (uint64_t)s->module, NULL);
-    free(s->code);
-    free(s);
+    shader_release(s, 0);
 }
 
 static RhiVertexLayout *v_vertex_layout_create(const RhiVertexElement *e, uint32_t n, const RhiShader *vs)
@@ -4143,7 +4330,7 @@ static int same_semantic(const ReflIO *a, const char *sem, uint32_t index)
  * own declaration order, and D3D11 links by semantic, so a pixel shader
  * that declares fewer inputs, or in another order, would otherwise read
  * the wrong ones. */
-static VkShaderModule linked_ps_module(const RhiShader *vs, const RhiShader *ps)
+static VkShaderModule linked_ps_module(const RhiShader *vs, const RhiShader *ps, int allow_trace)
 {
     VkShaderModuleCreateInfo ci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     VkShaderModule m = VK_NULL_HANDLE;
@@ -4170,7 +4357,7 @@ static VkShaderModule linked_ps_module(const RhiShader *vs, const RhiShader *ps)
             changed = 1;
         }
     }
-    if (trace_on())
+    if (allow_trace && trace_on())
         fprintf(stderr, "[VKTRACE] link vs %llu ps %llu: %s\n", (unsigned long long)vs->id,
                 (unsigned long long)ps->id, changed ? "pixel inputs moved" : "already agree");
     if (!changed) {
@@ -4182,6 +4369,42 @@ static VkShaderModule linked_ps_module(const RhiShader *vs, const RhiShader *ps)
     vkCreateShaderModule(V.dev, &ci, NULL, &m);
     free(code);
     return m;
+}
+
+static VkPipeline pipe_load_atomic(const Pipe *p)
+{
+#if defined(_WIN32)
+    return (VkPipeline)(uintptr_t)InterlockedCompareExchange64((volatile LONG64 *)&p->pipe, 0, 0);
+#else
+    return __atomic_load_n(&p->pipe, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void pipe_store_atomic(Pipe *p, VkPipeline pipe)
+{
+#if defined(_WIN32)
+    InterlockedExchange64((volatile LONG64 *)&p->pipe, (LONG64)(uintptr_t)pipe);
+#else
+    __atomic_store_n(&p->pipe, pipe, __ATOMIC_RELEASE);
+#endif
+}
+
+static int32_t pipe_state_load_atomic(const Pipe *p)
+{
+#if defined(_WIN32)
+    return (int32_t)InterlockedCompareExchange((volatile LONG *)&p->state, 0, 0);
+#else
+    return __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void pipe_state_store_atomic(Pipe *p, int32_t st)
+{
+#if defined(_WIN32)
+    InterlockedExchange((volatile LONG *)&p->state, (LONG)st);
+#else
+    __atomic_store_n(&p->state, st, __ATOMIC_RELEASE);
+#endif
 }
 
 static void add_refl(Pipe *p, const RhiShader *s)
@@ -4203,11 +4426,9 @@ static void add_refl(Pipe *p, const RhiShader *s)
     }
 }
 
-static Pipe *build_pipeline(const PipeKey *key)
+static int compile_pipe_job(PsoJob *job, int from_worker)
 {
     VkPipelineShaderStageCreateInfo st[2];
-    VkVertexInputBindingDescription vb[MAX_VB];
-    VkVertexInputAttributeDescription va[32];
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
@@ -4231,12 +4452,112 @@ static Pipe *build_pipeline(const PipeKey *key)
     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
     VkGraphicsPipelineCreateInfo gci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     VkShaderModule linked = VK_NULL_HANDLE;
-    const RhiShader *vs = V.vs, *ps = V.ps;
+    VkPipeline built = VK_NULL_HANDLE;
+    VkPipelineCache cache;
+    VkResult res;
+    const PipeKey *key = &job->key;
+    uint32_t nst = 0;
+
+    memset(st, 0, sizeof st);
+    st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[nst].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[nst].module = job->vs->module;
+    st[nst++].pName = job->vs->entry;
+    if (job->ps) {
+        linked = linked_ps_module(job->vs, job->ps, !from_worker);
+        st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[nst].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[nst].module = linked ? linked : job->ps->module;
+        st[nst++].pName = job->ps->entry;
+    }
+
+    vi.vertexBindingDescriptionCount = job->nvb;
+    vi.pVertexBindingDescriptions = job->vb;
+    vi.vertexAttributeDescriptionCount = job->nva;
+    vi.pVertexAttributeDescriptions = job->va;
+    ia.topology = key->topo_class == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                : key->topo_class == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                       : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    rs.polygonMode = key->fill == RHI_FILL_WIREFRAME && V.feat_fill ? VK_POLYGON_MODE_LINE
+                                                                    : VK_POLYGON_MODE_FILL;
+    rs.depthClampEnable = key->depth_clamp && V.feat_depth_clamp;
+    rs.lineWidth = 1.0f;
+    ms.rasterizationSamples = (VkSampleCountFlagBits)(key->samples ? key->samples : 1);
+    ms.pSampleMask = &job->key.sample_mask;
+    ms.alphaToCoverageEnable = key->blend.alpha_to_coverage ? VK_TRUE : VK_FALSE;
+    memset(&ba, 0, sizeof ba);
+    ba.blendEnable = key->blend.enable ? VK_TRUE : VK_FALSE;
+    ba.srcColorBlendFactor = vk_blend(key->blend.src);
+    ba.dstColorBlendFactor = vk_blend(key->blend.dst);
+    ba.colorBlendOp = vk_blend_op(key->blend.op);
+    ba.srcAlphaBlendFactor = vk_blend(key->blend.src_alpha);
+    ba.dstAlphaBlendFactor = vk_blend(key->blend.dst_alpha);
+    ba.alphaBlendOp = vk_blend_op(key->blend.op_alpha);
+    /* No pixel shader writes no colour, as under D3D11. */
+    ba.colorWriteMask = key->ps ? (key->blend.write_mask & 0xF) : 0;
+    cb.attachmentCount = key->color ? 1 : 0;
+    cb.pAttachments = &ba;
+    dy.dynamicStateCount = sizeof dyn / sizeof dyn[0];
+    dy.pDynamicStates = dyn;
+    ri.colorAttachmentCount = key->color ? 1 : 0;
+    ri.pColorAttachmentFormats = &job->key.color;
+    ri.depthAttachmentFormat = key->depth;
+    ri.stencilAttachmentFormat = has_stencil(key->depth) ? key->depth : VK_FORMAT_UNDEFINED;
+    gci.pNext = &ri;
+    gci.stageCount = nst;
+    gci.pStages = st;
+    gci.pVertexInputState = &vi;
+    gci.pInputAssemblyState = &ia;
+    gci.pViewportState = &vps;
+    gci.pRasterizationState = &rs;
+    gci.pMultisampleState = &ms;
+    gci.pDepthStencilState = &ds;
+    gci.pColorBlendState = &cb;
+    gci.pDynamicState = &dy;
+    gci.layout = V.pipe_layout;
+
+    if (from_worker) {
+        cache = V.worker_pcache;
+        res = vkCreateGraphicsPipelines(V.dev, cache, 1, &gci, NULL, &built);
+    } else {
+        pcache_lock_acquire();
+        cache = V.pcache;
+        res = vkCreateGraphicsPipelines(V.dev, cache, 1, &gci, NULL, &built);
+        pcache_lock_release();
+    }
+    if (linked)
+        vkDestroyShaderModule(V.dev, linked, NULL);
+    shader_release(job->vs, from_worker);
+    shader_release(job->ps, from_worker);
+
+    if (res != VK_SUCCESS || !built) {
+        static volatile int32_t said;
+#if defined(_WIN32)
+        int32_t prev = (int32_t)InterlockedIncrement((volatile LONG *)&said) - 1;
+#else
+        int32_t prev = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
+#endif
+        if (prev < 10)
+            fprintf(stderr, "[RHI] vulkan: a pipeline could not be built; its draws are skipped\n");
+        pipe_store_atomic(job->target, VK_NULL_HANDLE);
+        pipe_state_store_atomic(job->target, PIPE_FAILED);
+        return 0;
+    }
+    pipe_store_atomic(job->target, built);
+    pipe_state_store_atomic(job->target, PIPE_READY);
+    return 1;
+}
+
+static Pipe *prepare_pipe_job(const PipeKey *key, PsoJob **out_job)
+{
+    RhiShader *vs = V.vs, *ps = V.ps;
     const RhiVertexLayout *l = V.layout;
-    uint32_t nst = 0, nva = 0, i, k;
+    uint32_t nva = 0, i, k;
     uint32_t slot_off[MAX_VB];
     Pipe *p = calloc(1, sizeof *p);
+    PsoJob *job;
 
+    *out_job = NULL;
     if (!p)
         return NULL;
     p->key = *key;
@@ -4246,24 +4567,25 @@ static Pipe *build_pipeline(const PipeKey *key)
         if (!binding_declared(p->b[i].binding, p->b[i].kind)) {
             fprintf(stderr, "[RHI] vulkan: a shader uses binding %u, which the descriptor set "
                             "does not declare (rhi_vulkan_bindings.h)\n", p->b[i].binding);
+            p->state = PIPE_FAILED;
             return p;                   /* p->pipe stays null: the draw is skipped */
         }
 
-    memset(st, 0, sizeof st);
-    st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    st[nst].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    st[nst].module = vs->module;
-    st[nst++].pName = vs->entry;
-    if (ps) {
-        linked = linked_ps_module(vs, ps);
-        st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        st[nst].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        st[nst].module = linked ? linked : ps->module;
-        st[nst++].pName = ps->entry;
+    job = calloc(1, sizeof *job);
+    if (!job) {
+        p->state = PIPE_FAILED;
+        return p;
     }
+    job->target = p;
+    job->key = *key;
+    job->vs = vs;
+    job->ps = ps;
+    shader_retain(vs);
+    shader_retain(ps);
 
     /* Vertex input: each element goes to the location the vertex shader
-     * reads its semantic at; strides are dynamic state. */
+     * reads its semantic at; strides are dynamic state. Computed here on
+     * the render thread so the worker never dereferences RhiVertexLayout. */
     memset(slot_off, 0, sizeof slot_off);
     for (i = 0; l && i < l->n && nva < 32; i++) {
         const RhiVertexElement *e = &l->e[i];
@@ -4289,10 +4611,10 @@ static Pipe *build_pipeline(const PipeKey *key)
                     sem, idx, e->slot, (unsigned)e->format, off, (int)loc);
         if (loc == 0xFFFFFFFFu)
             continue;                   /* D3D11 lets a layout carry what the shader ignores */
-        va[nva].location = loc;
-        va[nva].binding = e->slot;
-        va[nva].format = vk_format(e->format);
-        va[nva].offset = off;
+        job->va[nva].location = loc;
+        job->va[nva].binding = e->slot;
+        job->va[nva].format = vk_format(e->format);
+        job->va[nva].offset = off;
         nva++;
         for (k = 0; k < p->nvb; k++)
             if (p->vb_slots[k] == e->slot)
@@ -4301,63 +4623,172 @@ static Pipe *build_pipeline(const PipeKey *key)
             p->vb_slots[p->nvb++] = e->slot;
     }
     for (k = 0; k < p->nvb; k++) {
-        vb[k].binding = p->vb_slots[k];
-        vb[k].stride = 0;
-        vb[k].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+        job->vb[k].binding = p->vb_slots[k];
+        job->vb[k].stride = 0;
+        job->vb[k].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     }
-    vi.vertexBindingDescriptionCount = p->nvb;
-    vi.pVertexBindingDescriptions = vb;
-    vi.vertexAttributeDescriptionCount = nva;
-    vi.pVertexAttributeDescriptions = va;
-    ia.topology = key->topo_class == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                : key->topo_class == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
-                                       : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    rs.polygonMode = key->fill == RHI_FILL_WIREFRAME && V.feat_fill ? VK_POLYGON_MODE_LINE
-                                                                    : VK_POLYGON_MODE_FILL;
-    rs.depthClampEnable = key->depth_clamp && V.feat_depth_clamp;
-    rs.lineWidth = 1.0f;
-    ms.rasterizationSamples = (VkSampleCountFlagBits)(key->samples ? key->samples : 1);
-    ms.pSampleMask = &p->key.sample_mask;
-    ms.alphaToCoverageEnable = key->blend.alpha_to_coverage ? VK_TRUE : VK_FALSE;
-    memset(&ba, 0, sizeof ba);
-    ba.blendEnable = key->blend.enable ? VK_TRUE : VK_FALSE;
-    ba.srcColorBlendFactor = vk_blend(key->blend.src);
-    ba.dstColorBlendFactor = vk_blend(key->blend.dst);
-    ba.colorBlendOp = vk_blend_op(key->blend.op);
-    ba.srcAlphaBlendFactor = vk_blend(key->blend.src_alpha);
-    ba.dstAlphaBlendFactor = vk_blend(key->blend.dst_alpha);
-    ba.alphaBlendOp = vk_blend_op(key->blend.op_alpha);
-    /* No pixel shader writes no colour, as under D3D11. */
-    ba.colorWriteMask = key->ps ? (key->blend.write_mask & 0xF) : 0;
-    cb.attachmentCount = key->color ? 1 : 0;
-    cb.pAttachments = &ba;
-    dy.dynamicStateCount = sizeof dyn / sizeof dyn[0];
-    dy.pDynamicStates = dyn;
-    ri.colorAttachmentCount = key->color ? 1 : 0;
-    ri.pColorAttachmentFormats = &p->key.color;
-    ri.depthAttachmentFormat = key->depth;
-    ri.stencilAttachmentFormat = has_stencil(key->depth) ? key->depth : VK_FORMAT_UNDEFINED;
-    gci.pNext = &ri;
-    gci.stageCount = nst;
-    gci.pStages = st;
-    gci.pVertexInputState = &vi;
-    gci.pInputAssemblyState = &ia;
-    gci.pViewportState = &vps;
-    gci.pRasterizationState = &rs;
-    gci.pMultisampleState = &ms;
-    gci.pDepthStencilState = &ds;
-    gci.pColorBlendState = &cb;
-    gci.pDynamicState = &dy;
-    gci.layout = V.pipe_layout;
-    if (vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &gci, NULL, &p->pipe) != VK_SUCCESS) {
-        static int said;
-        if (said++ < 10)
-            fprintf(stderr, "[RHI] vulkan: a pipeline could not be built; its draws are skipped\n");
-        p->pipe = VK_NULL_HANDLE;
-    }
-    if (linked)
-        vkDestroyShaderModule(V.dev, linked, NULL);
+    job->nvb = p->nvb;
+    job->nva = nva;
+    *out_job = job;
     return p;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI pso_worker_main(LPVOID arg)
+#else
+static void *pso_worker_main(void *arg)
+#endif
+{
+    (void)arg;
+#if defined(__ANDROID__)
+    pthread_setname_np(pthread_self(), "vk-pso-worker");
+#endif
+    for (;;) {
+        PsoJob *job = NULL;
+        int do_save = 0;
+#if defined(_WIN32)
+        EnterCriticalSection(&V.pso_lock);
+        while (!V.pso_head && !V.pso_stop)
+            SleepConditionVariableCS(&V.pso_cv, &V.pso_lock, INFINITE);
+        if (V.pso_stop) {
+            PsoJob *rem = V.pso_head;
+            V.pso_head = V.pso_tail = NULL;
+            LeaveCriticalSection(&V.pso_lock);
+            while (rem) {
+                PsoJob *nx = rem->next;
+                shader_release(rem->vs, 1);
+                shader_release(rem->ps, 1);
+                free(rem);
+                rem = nx;
+            }
+            return 0;
+        }
+        job = V.pso_head;
+        V.pso_head = job->next;
+        if (!V.pso_head)
+            V.pso_tail = NULL;
+        LeaveCriticalSection(&V.pso_lock);
+#else
+        pthread_mutex_lock(&V.pso_lock);
+        while (!V.pso_head && !V.pso_stop)
+            pthread_cond_wait(&V.pso_cv, &V.pso_lock);
+        if (V.pso_stop) {
+            PsoJob *rem = V.pso_head;
+            V.pso_head = V.pso_tail = NULL;
+            pthread_mutex_unlock(&V.pso_lock);
+            while (rem) {
+                PsoJob *nx = rem->next;
+                shader_release(rem->vs, 1);
+                shader_release(rem->ps, 1);
+                free(rem);
+                rem = nx;
+            }
+            return NULL;
+        }
+        job = V.pso_head;
+        V.pso_head = job->next;
+        if (!V.pso_head)
+            V.pso_tail = NULL;
+        pthread_mutex_unlock(&V.pso_lock);
+#endif
+        {
+            int ok = compile_pipe_job(job, 1);
+            uint32_t queued = 0, compiled = 0, failed = 0, sync_n = 0, skipped = 0;
+            int log_milestone = 0;
+            free(job);
+#if defined(_WIN32)
+            EnterCriticalSection(&V.pso_lock);
+#else
+            pthread_mutex_lock(&V.pso_lock);
+#endif
+            if (ok) {
+                V.pso_compiled++;
+                V.pso_dirty_cache++;
+            } else {
+                V.pso_failed++;
+            }
+            compiled = V.pso_compiled;
+            failed = V.pso_failed;
+            queued = V.pso_queued;
+            sync_n = V.pso_sync;
+            skipped = V.pso_skipped_draws;
+            if (ok && (compiled == 1 || compiled == 10 || compiled == 50 || (compiled % 100) == 0))
+                log_milestone = 1;
+            if (V.pso_dirty_cache >= 32 || (!V.pso_head && V.pso_dirty_cache > 0)) {
+                V.pso_dirty_cache = 0;
+                do_save = 1;
+            }
+#if defined(_WIN32)
+            LeaveCriticalSection(&V.pso_lock);
+#else
+            pthread_mutex_unlock(&V.pso_lock);
+#endif
+            if (log_milestone) {
+                fprintf(stderr,
+                        "[RHI] vulkan: async PSO progress (queued=%u, compiled=%u, failed=%u, sync=%u, skipped_draws=%u)\n",
+                        queued, compiled, failed, sync_n, skipped);
+                fflush(stderr);
+            }
+            if (do_save)
+                pcache_save_ex(1);
+        }
+    }
+}
+
+static void pso_worker_start(void)
+{
+    V.pso_running = 0;
+    V.pso_stop = 0;
+    V.pso_head = V.pso_tail = NULL;
+    V.pso_queued = V.pso_compiled = V.pso_failed = V.pso_sync = V.pso_skipped_draws = V.pso_dirty_cache = 0;
+    if (V.async_pso) {
+        pso_sync_init_once();
+#if defined(_WIN32)
+        V.pso_thread = CreateThread(NULL, 0, pso_worker_main, NULL, 0, NULL);
+        if (V.pso_thread)
+            V.pso_running = 1;
+#else
+        if (pthread_create(&V.pso_thread, NULL, pso_worker_main, NULL) == 0)
+            V.pso_running = 1;
+#endif
+        if (!V.pso_running) {
+            V.async_pso = 0;
+            V.async_pso_reason = "thread-create-failed";
+        }
+    }
+    fprintf(stderr,
+            "[RHI] vulkan: async PSO worker %s (vendor=0x%04X, device=%s, cache=%s, reason=%s)\n",
+            V.pso_running ? "ENABLED" : "DISABLED",
+            (unsigned)V.props.vendorID, V.props.deviceName,
+            V.disable_pcache ? "off" : (V.worker_pcache ? "split-merged" : "shared"),
+            V.async_pso_reason ? V.async_pso_reason : "default");
+    fflush(stderr);
+}
+
+static void pso_worker_stop(void)
+{
+    if (!V.pso_running)
+        return;
+#if defined(_WIN32)
+    EnterCriticalSection(&V.pso_lock);
+    V.pso_stop = 1;
+    WakeAllConditionVariable(&V.pso_cv);
+    LeaveCriticalSection(&V.pso_lock);
+    WaitForSingleObject(V.pso_thread, INFINITE);
+    CloseHandle(V.pso_thread);
+    V.pso_thread = NULL;
+#else
+    pthread_mutex_lock(&V.pso_lock);
+    V.pso_stop = 1;
+    pthread_cond_broadcast(&V.pso_cv);
+    pthread_mutex_unlock(&V.pso_lock);
+    pthread_join(V.pso_thread, NULL);
+#endif
+    V.pso_running = 0;
+    fprintf(stderr,
+            "[RHI] vulkan: async PSO worker stopped (queued=%u, compiled=%u, failed=%u, sync=%u, skipped_draws=%u)\n",
+            V.pso_queued, V.pso_compiled, V.pso_failed, V.pso_sync, V.pso_skipped_draws);
+    fflush(stderr);
 }
 
 static Pipe *find_pipeline(void)
@@ -4396,13 +4827,44 @@ static Pipe *find_pipeline(void)
         return NULL;
     s = pipe_slot(&k);
     if (!*s) {
-        *s = build_pipeline(&k);
-        if (*s) {
+        PsoJob *job = NULL;
+        Pipe *p = prepare_pipe_job(&k, &job);
+        if (p) {
+            /* Fullscreen utility passes (V.layout == NULL: swapchain blit,
+             * clear, movie, HUD/touch overlay) and occlusion-counted draws
+             * compile synchronously so present/init frames never drop. */
+            int use_async = (job != NULL && V.async_pso && V.pso_running &&
+                             V.layout != NULL && !V.occl_counting);
+            *s = p;
             V.npipes++;
-            /* Saved as it grows too, not only at shutdown: a run that is
-             * killed or crashes never reaches the destroy path. */
-            if (V.npipes % 32 == 0)
-                pcache_save();
+            if (use_async) {
+                pipe_state_store_atomic(p, PIPE_PENDING);
+#if defined(_WIN32)
+                EnterCriticalSection(&V.pso_lock);
+                if (V.pso_tail) V.pso_tail->next = job;
+                else V.pso_head = job;
+                V.pso_tail = job;
+                V.pso_queued++;
+                WakeConditionVariable(&V.pso_cv);
+                LeaveCriticalSection(&V.pso_lock);
+#else
+                pthread_mutex_lock(&V.pso_lock);
+                if (V.pso_tail) V.pso_tail->next = job;
+                else V.pso_head = job;
+                V.pso_tail = job;
+                V.pso_queued++;
+                pthread_cond_signal(&V.pso_cv);
+                pthread_mutex_unlock(&V.pso_lock);
+#endif
+            } else if (job) {
+                compile_pipe_job(job, 0);
+                free(job);
+                V.pso_sync++;
+                /* Saved as it grows too, not only at shutdown: a run that is
+                 * killed or crashes never reaches the destroy path. */
+                if (!V.pso_running && V.npipes % 32 == 0)
+                    pcache_save();
+            }
         }
     }
     return *s;
@@ -4678,6 +5140,7 @@ static int prepare_draw(void)
 {
     VkCommandBuffer cb;
     Pipe *p;
+    VkPipeline pipe;
     uint32_t k;
 
     if (!V.vs || (!V.rt_color && !V.rt_depth) || !V.nvp ||
@@ -4690,8 +5153,14 @@ static int prepare_draw(void)
         V.last_pipe = p;
         V.pipe_dirty = 0;
     }
-    if (!p || !p->pipe)
+    if (!p)
         return 0;
+    pipe = pipe_load_atomic(p);
+    if (!pipe) {
+        if (pipe_state_load_atomic(p) == PIPE_PENDING)
+            V.pso_skipped_draws++;
+        return 0;
+    }
     /* Ensure any render-target or depth image about to be sampled is in
      * SHADER_READ_ONLY_OPTIMAL before entering the rendering scope. */
     for (k = 0; k < p->nb; k++) {
@@ -4713,9 +5182,9 @@ static int prepare_draw(void)
     if (!begin_rendering())
         return 0;
     cb = cmd();
-    if (p->pipe != V.cur_pipe) {
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
-        V.cur_pipe = p->pipe;
+    if (pipe != V.cur_pipe) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        V.cur_pipe = pipe;
     }
     apply_dynamic_state(cb);
     for (k = 0; k < p->nvb; k++) {
